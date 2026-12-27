@@ -52,6 +52,7 @@ export default defineConfig({
       },
     },
     include: [
+      "tests/lgpd-consent-integrity.test.ts",
       "src/**/*.test.ts",
       "src/**/*.test.tsx",
       "src/**/*.spec.ts",
