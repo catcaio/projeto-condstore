@@ -9,14 +9,14 @@ import { conversationRepository } from '@/modules/conversations/infrastructure/c
 import { messageRepository } from '@/infra/repositories/message.repository';
 import { endUserConsentRepository } from '@/infra/repositories/end-user-consent.repository';
 import { funnelRepository, FunnelStage } from '@/modules/funnel/funnel.repository';
-import { tenants, customerContacts, organizations, conversations, messages, freightFunnelEvents, endUserConsents } from '@/drizzle/schema';
+import { tenants, customerContacts, organizations, conversations, messages, freightFunnelEvents, endUserConsents, userConsentsLog } from '@/drizzle/schema';
 
 vi.mock('@/infra/db', () => ({ getDb: vi.fn() }));
 vi.mock('@/infra/redis.client', () => ({ redisClient: { isAvailable: () => false } }));
 vi.mock('@/modules/finops', () => ({ planEnforcementService: { invalidateCache: vi.fn() } }));
 vi.mock('@/infra/logger', () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
 
-type Row = Record<string, string | boolean>;
+type Row = Record<string, string | boolean | Date>;
 function fixture() {
     const tables = new Map<unknown, Row[]>();
     function rows(table: unknown) {
@@ -43,9 +43,11 @@ function fixture() {
                 if (table === tenants) return { for: lock };
                 const found = rows(table).filter(r => r.tenantId === params[0] &&
                     (params.includes(r.phoneHash) || params.includes(r.id)));
-                if (table === endUserConsents) return found;
-                const limit = async (n: number) => found.slice(0, n)
-                    .map(r => table === customerContacts ? { ...r, contactId: r.id } : r);
+                if (table === endUserConsents || table === userConsentsLog) return Object.assign(found, { for: async () => [...found] });
+                const limit = (n: number) => {
+                    const result = found.slice(0, n).map(r => table === customerContacts ? { ...r, contactId: r.id } : r);
+                    return Object.assign(result, { for: async () => [...result] });
+                };
                 return { limit, orderBy: () => ({ limit }) };
             },
         }) }),
@@ -69,14 +71,16 @@ it('keeps CRM, open conversation, messages, funnel and consent aligned across co
         await messageRepository.saveInboundMessage({ tenantId: tenant, messageSid: tenant, fromPhone: number,
             body: 'synthetic', rawPayload: '{}', direction: 'inbound', intent: 'unknown' });
         await funnelRepository.saveEvent({ tenantId: tenant, phoneNumber: '1130000000', sessionId: hash, stage: FunnelStage.FLOW_STARTED });
-        await endUserConsentRepository.recordOptIn(tenant, hash, 'test');
+        await endUserConsentRepository.recordOptIn(tenant, hash, 'test', {
+            phone: number, contactId: first.contactId, receivedAt: Date.now(), isNew: true,
+        });
         expect((await endUserConsentRepository.getConsent(tenant, hash))?.consentGiven).toBe(true);
         for (const table of [customerContacts, conversations, messages, freightFunnelEvents, endUserConsents]) {
             expect(rows(table).filter(r => r.tenantId === tenant)).toEqual([expect.objectContaining({ phoneHash: hash })]);
         }
         expect(rows(organizations).at(-1)?.cnpjHash).toMatch(/^pending:/);
     }
-    expect(lock).toHaveBeenCalledTimes(8);
+    expect(lock).toHaveBeenCalledTimes(10);
     expect(lock).toHaveBeenCalledWith('update');
     expect(await endUserConsentRepository.getConsent('b', phoneKeys(number, 'a').hash)).toBeNull();
 });
@@ -99,7 +103,56 @@ it('denies a legacy grant alone and preserves revocation across versions', async
     const read = () => endUserConsentRepository.getConsent('a', hash, conversation);
     rows(endUserConsents).push({ tenantId: 'a', phoneHash: conversation[1], consentGiven: true });
     expect(await read()).toBeNull();
-    await endUserConsentRepository.recordOptIn('a', hash, 'test');
+    rows(customerContacts).push({ id: 'c', tenantId: 'a', phoneHash: hash, phoneEncrypted: encryptString(number) });
+    expect(await endUserConsentRepository.recordOptIn('a', hash, 'test', {
+        phone: number, contactId: 'c', receivedAt: Date.now(), isNew: false,
+    })).toBe(true);
     await endUserConsentRepository.revokeConsent('a', conversation[1], 'test');
     expect((await read())?.consentGiven).toBe(false);
+});
+
+it('requires a verified newer v1 grant and treats simultaneous or later denials as final', async () => {
+    const { rows } = fixture();
+    const keys = phoneKeys(number, 'a');
+    const legacy = keys.conversation[1];
+    const read = () => endUserConsentRepository.getConsent('a', keys.hash, keys.conversation);
+    const state = (phoneHash: string, consentGiven: boolean) => ({ tenantId: 'a', phoneHash, consentGiven });
+    rows(customerContacts).push({ tenantId: 'a', phoneHash: legacy, phoneEncrypted: encryptString(number) });
+    rows(endUserConsents).push(state(legacy, false), { ...state(keys.hash, true), consentTimestamp: new Date(3000) });
+    const log = rows(userConsentsLog);
+    log.push({ ...state(keys.hash, true), timestamp: new Date(3000), source: 'whatsapp_frank' });
+    expect((await read())?.consentGiven).toBe(false);
+    log.push({ ...state(legacy, false), timestamp: new Date(2000) });
+    expect((await read())?.consentGiven).toBe(true);
+    rows(customerContacts).push({ ...rows(customerContacts)[0] });
+    expect((await read())?.consentGiven).toBe(false);
+    rows(customerContacts).pop();
+    log.push({ ...state(legacy, false), timestamp: new Date(3000) });
+    expect((await read())?.consentGiven).toBe(false);
+    log.push({ ...state(legacy, false), timestamp: new Date(4000) });
+    expect((await read())?.consentGiven).toBe(false);
+    rows(endUserConsents)[1].consentGiven = false;
+    expect((await read())?.consentGiven).toBe(false);
+});
+
+it('checks revocation under lock before renewal and preserves prior audit entries', async () => {
+    const { rows } = fixture();
+    const keys = phoneKeys(number, 'a');
+    const original = { tenantId: 'a', phoneHash: keys.conversation[1], consentGiven: false };
+    const event = { ...original, timestamp: new Date(2000) };
+    rows(customerContacts).push({ id: 'c', tenantId: 'a', phoneHash: keys.hash, phoneEncrypted: encryptString(number) });
+    rows(endUserConsents).push(original);
+    rows(userConsentsLog).push(event);
+    const accept = (receivedAt: number, contactId = 'c') =>
+        endUserConsentRepository.recordOptIn('a', keys.hash, 'whatsapp_frank',
+            { phone: number, contactId, receivedAt, isNew: false });
+    expect(await accept(1999)).toBe(false);
+    expect(await accept(2999)).toBe(false);
+    expect(await accept(3000, 'changed')).toBe(false);
+    expect(rows(userConsentsLog)).toEqual([event]);
+    expect(await accept(3000)).toBe(true);
+    expect(rows(userConsentsLog)).toEqual([event, expect.objectContaining({ consentGiven: true, phoneHash: keys.hash })]);
+    expect((await endUserConsentRepository.getConsent('a', keys.hash))?.consentGiven).toBe(true);
+    await endUserConsentRepository.revokeConsent('a', keys.conversation[1], 'test');
+    expect((await endUserConsentRepository.getConsent('a', keys.hash))?.consentGiven).toBe(false);
 });

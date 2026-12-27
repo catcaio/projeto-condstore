@@ -134,6 +134,19 @@ describe('WhatsApp Inbound Orchestrator', () => {
         (resolveConversationMode as any).mockReturnValue({ mode: 'ASSISTED', reason: 'test_default' });
     });
 
+    it('allows an explicit renewed opt-in to be checked after a legacy denial', async () => {
+        const { phoneKeys } = await import('@/infra/pii/phone');
+        const keys = phoneKeys(defaultPayload.fromE164, defaultPayload.tenantId);
+        vi.mocked(endUserConsentRepository.getConsent).mockResolvedValueOnce({
+            consentGiven: false, phoneHash: keys.conversation[1],
+        } as never);
+        vi.mocked(endUserConsentRepository.recordOptIn).mockRejectedValueOnce(new Error('renewal blocked'));
+        await expect(whatsappInboundOrchestrator.process({
+            ...defaultPayload, fromHash: keys.hash, rawBodyText: 'aceito',
+        })).rejects.toThrow('renewal blocked');
+        expect(conversationService.findOrCreateConversationByPhone).not.toHaveBeenCalled();
+    });
+
     it('does not register consent when a shared number is unresolved', async () => {
         const { customerResolutionService } = await import('@/modules/customers/customer-resolution.service');
         vi.mocked(endUserConsentRepository.getConsent).mockResolvedValueOnce(null);

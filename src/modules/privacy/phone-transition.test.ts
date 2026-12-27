@@ -105,3 +105,16 @@ print(json.dumps(out))
         expect(JSON.parse(result)).toEqual([[], [['old']], [], [], []]);
     });
 });
+
+it('reopens only a uniquely linked identity with a strictly newer audited v1 decision', () => {
+    const rows = snapshot('a');
+    const denial = { phoneHash: keys.conversation[1], consentGiven: false, timestamp: new Date(1000) };
+    const grant = { phoneHash: keys.hash, consentGiven: true, timestamp: new Date(2000) };
+    rows[5].history = [denial];
+    rows.push({ tenantId: 'a', scope: 'consent', id: 'v1', phoneHash: keys.hash,
+        consentGiven: true, consentTimestamp: grant.timestamp, history: [grant] });
+    expect(planTransition('a', rows).report).toMatchObject({ conflicts: 0, revoked: 0 });
+    expect(selectPrivacyRows('a', rows, phone, 'erase')).toEqual([]);
+    rows[5].history.push({ ...denial, timestamp: grant.timestamp });
+    expect(planTransition('a', rows).report).toMatchObject({ conflicts: 1, revoked: 1 });
+});

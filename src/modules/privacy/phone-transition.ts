@@ -1,3 +1,4 @@
+import { effectiveConsent, type ConsentEvent } from '@/infra/pii/consent';
 import { decryptString } from '@/infra/pii/crypto';
 import { phoneKeys } from '@/infra/pii/phone';
 
@@ -9,6 +10,8 @@ export type IdentityRow = {
     phoneHash: string | null;
     phoneEncrypted?: string | null;
     consentGiven?: boolean;
+    consentTimestamp?: Date | null;
+    history?: ConsentEvent[];
     createdAt?: Date;
 };
 
@@ -70,9 +73,10 @@ export function planTransition(tenantId: string, rows: IdentityRow[]) {
     for (const [key, group] of groups) {
         const contacts = group.filter(row => row.scope === 'contact');
         const decisions = group.filter(row => row.scope === 'consent');
-        if (decisions.some(row => row.consentGiven === false)) report.revoked++;
+        const decision = effectiveConsent(key, decisions, decisions.flatMap(row => row.history ?? []));
+        if (decision?.consentGiven === false) report.revoked++;
         if (conflicts.has(key) || contacts.length !== 1 ||
-            new Set(decisions.map(row => row.consentGiven)).size > 1) {
+            (new Set(decisions.map(row => row.consentGiven)).size > 1 && !decision?.consentGiven)) {
             report.conflicts++;
             continue;
         }

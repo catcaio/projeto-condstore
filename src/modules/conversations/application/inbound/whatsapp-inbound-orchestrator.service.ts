@@ -111,10 +111,7 @@ export const whatsappInboundOrchestrator = {
 
         // 2. LGPD Consent Check
         const keys = phoneKeys(fromE164, tenantId);
-        const userConsent = await endUserConsentRepository.getConsent(tenantId, fromHash, keys.conversation);
-        if (userConsent?.consentGiven === false && userConsent.phoneHash && userConsent.phoneHash !== fromHash) {
-            return { type: 'ACK_ONLY' };
-        }
+        const userConsent = await endUserConsentRepository.getConsent(tenantId, fromHash, [...keys.contact, ...keys.message]);
         const hasConsent = userConsent?.consentGiven === true;
 
         if (!hasConsent) {
@@ -145,7 +142,10 @@ export const whatsappInboundOrchestrator = {
         const identity = await customerResolutionService.resolveOrCreateCustomer(tenantId, fromE164, contactName);
         // Resolve shared or incomplete contacts before persisting a grant.
         if (!hasConsent) {
-            await endUserConsentRepository.recordOptIn(tenantId, fromHash, 'whatsapp_frank');
+            const accepted = await endUserConsentRepository.recordOptIn(tenantId, fromHash, 'whatsapp_frank', {
+                phone: fromE164, contactId: identity.contactId, receivedAt: processingStartTime, isNew: identity.isNew,
+            });
+            if (!accepted) return { type: 'ACK_ONLY' };
         }
         structuredLogger.info('whatsapp_orchestrator_step', { step: 'customer_resolvido', tenantId, messageSid, requestId, customerId: identity.customerId });
 
