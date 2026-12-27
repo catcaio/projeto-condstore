@@ -56,7 +56,23 @@ jobs:
         run: npm run lint
 
       - name: Run coverage gate
-        run: npm run test:coverage
+        run: |
+          set -euo pipefail
+          password=$(openssl rand -hex 24)
+          echo "::add-mask::$password"
+          container=$(docker run --rm -d -p 127.0.0.1::3306 \
+            -e MYSQL_DATABASE=cas_test -e MYSQL_ROOT_PASSWORD="$password" mysql:8.0)
+          trap 'docker stop "$container" >/dev/null' EXIT
+          for attempt in {1..60}; do
+            if docker exec -e MYSQL_PWD="$password" "$container" mysql -h127.0.0.1 -e 'SELECT 1' cas_test >/dev/null 2>&1; then
+              break
+            fi
+            sleep 2
+          done
+          sed 's/--> statement-breakpoint//g' drizzle/0081_silky_zaran.sql drizzle/0082_cooing_charles_xavier.sql |
+            docker exec -i -e MYSQL_PWD="$password" "$container" mysql -h127.0.0.1 cas_test
+          address=$(docker port "$container" 3306/tcp)
+          TEST_DATABASE_URL="mysql://root:$password@$address/cas_test" npm run test:coverage
 
       - name: Upload coverage artifacts
         if: always()
