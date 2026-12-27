@@ -1,5 +1,5 @@
-import { and, eq, inArray } from 'drizzle-orm';
-import { customerContacts, customers, tenants } from '@/drizzle/schema';
+import { and, eq, inArray, ne } from 'drizzle-orm';
+import { customerContacts, customers, organizations, tenants } from '@/drizzle/schema';
 import { getDb } from '@/infra/db';
 import { decryptString } from '@/infra/pii/crypto';
 import { phoneKeys } from '@/infra/pii/phone';
@@ -46,7 +46,7 @@ export async function resolveCustomerByPhone(
     if (!matches.length) return null;
     if (matches.length !== 1) throw new Error('AMBIGUOUS_CONTACT');
     const match = matches[0];
-    const customer = await verifyContactCustomer(db, tenantId, keys.e164, match);
+    const { customer } = await verifyContactCustomer(db, tenantId, keys.e164, match);
     return {
         contactId: match.contactId, customerId: match.customerId,
         organizationId: customer.organizationId, confidenceScore: 1,
@@ -66,7 +66,13 @@ export async function verifyContactCustomer(
     if (!customer?.organizationId || (match.organizationId && match.organizationId !== customer.organizationId)) {
         throw new Error('CONTACT_ORGANIZATION_MISMATCH');
     }
-    return customer;
+    const [organization] = await db.select().from(organizations).where(and(
+        eq(organizations.tenantId, tenantId),
+        eq(organizations.id, customer.organizationId),
+        ne(organizations.status, 'merged'),
+    )).limit(1);
+    if (!organization) throw new Error('CONTACT_ORGANIZATION_MISMATCH');
+    return { customer, organization };
 }
 
 export const identityResolverService = {

@@ -5,7 +5,7 @@ import { MySqlDialect } from 'drizzle-orm/mysql-core';
 import { getDb } from '@/infra/db';
 import { encryptString, decryptString } from '@/infra/pii/crypto';
 import { phoneKeys } from '@/infra/pii/phone';
-import { customerContacts, conversations, tenants, customers, frankSessionState } from '@/drizzle/schema';
+import { customerContacts, conversations, tenants, customers, organizations, frankSessionState } from '@/drizzle/schema';
 import { publishOperationalEvent } from '@/lib/events/operational-event-bus';
 import { GET } from '../route';
 import { POST } from '../customer/route';
@@ -46,6 +46,7 @@ beforeEach(() => {
             if (table === customerContacts && fail) throw new Error('private detail');
             const rows = table === conversations ? [conversation] : table === customerContacts ? contacts : [];
             if (table === customers) return { limit: () => [{ id: 'cust', organizationId: 'one' }] };
+            if (table === organizations) return { limit: () => tenant === 'a' && ids.includes('one') ? [{ id: 'one' }] : [] };
             if (table === frankSessionState) return { limit: () => [{ customerId: 'foreign', organizationId: 'two' }] };
             const found = rows.filter(r => r.tenantId === tenant && ids.includes(table === conversations ? r.id : r.phoneHash));
             return { orderBy: () => [], limit: (n: number) => Object.assign(found.slice(0, n), { for: () => found.slice(0, n) }) };

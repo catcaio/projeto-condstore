@@ -1,6 +1,6 @@
 import { verifyContactCustomer } from '@/modules/customers/identity-resolver/identity-resolver.service';
 import { phoneKeys } from '@/infra/pii/phone';
-import { and, desc, eq, inArray, sql, or, isNull, ne } from 'drizzle-orm';
+import { and, desc, eq, inArray, sql, or, isNull } from 'drizzle-orm';
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAdmin } from '@/infra/auth/guards';
 import { getDb, withTenantIdNotDeleted, withTenantNotDeleted } from '@/infra/db';
@@ -133,13 +133,14 @@ export async function GET(request: NextRequest, context: { params: Promise<{ id:
             if (contacts.length > 1) throw new Error('AMBIGUOUS_CONTACT');
             const candidate = contacts[0];
             if (candidate) {
-                const customer = await verifyContactCustomer(db, tenantId, keys.e164, candidate);
+                const { customer, organization } = await verifyContactCustomer(db, tenantId, keys.e164, candidate);
                 if ((conversation.customerId && conversation.customerId !== candidate.customerId) ||
                     (conversation.organizationId && conversation.organizationId !== customer.organizationId)) {
                     throw new Error('CONVERSATION_IDENTITY_MISMATCH');
                 }
                 contact = candidate;
                 dbCustomer = customer;
+                organizationRecord = organization;
                 resolvedCustomerId = candidate.customerId;
                 resolvedOrganizationId = customer.organizationId;
                 const session = await loadFrankSessionSafely(tenantId, keys.hash, requestId);
@@ -149,14 +150,6 @@ export async function GET(request: NextRequest, context: { params: Promise<{ id:
                 }
             }
 
-            const [organizationResult] = resolvedOrganizationId
-                ? await db
-                    .select()
-                    .from(organizations)
-                    .where(and(eq(organizations.tenantId, tenantId), eq(organizations.id, resolvedOrganizationId), ne(organizations.status, 'merged')))
-                    .limit(1)
-                : [];
-            organizationRecord = organizationResult ?? null;
 
             if (resolvedCustomerId) {
                 const [ordersStats] = await db.select({ 
@@ -276,14 +269,6 @@ export async function GET(request: NextRequest, context: { params: Promise<{ id:
                 conversationId,
             });
         }
-        const [organizationResult] = resolvedOrganizationId
-            ? await db
-                .select()
-                .from(organizations)
-                .where(and(eq(organizations.tenantId, tenantId), eq(organizations.id, resolvedOrganizationId), ne(organizations.status, 'merged')))
-                .limit(1)
-            : [];
-        organizationRecord = organizationResult ?? null;
 
         const conversationQuotes = await db.select().from(simulations)
             .where(and(eq(simulations.tenantId, tenantId), eq(simulations.conversationId, conversationId)))

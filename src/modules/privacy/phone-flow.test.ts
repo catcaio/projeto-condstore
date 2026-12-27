@@ -156,3 +156,16 @@ it('checks revocation under lock before renewal and preserves prior audit entrie
     await endUserConsentRepository.revokeConsent('a', keys.conversation[1], 'test');
     expect((await endUserConsentRepository.getConsent('a', keys.hash))?.consentGiven).toBe(false);
 });
+
+it('rejects a missing or foreign organization even if contact and customer agree', async () => {
+    const { rows } = fixture();
+    const resolve = () => customerResolutionService.resolveOrCreateCustomer('a', number);
+    await resolve();
+    const [organization] = rows(organizations);
+    organization.tenantId = 'b';
+    await expect(resolve()).rejects.toThrow('CONTACT_ORGANIZATION_MISMATCH');
+    rows(organizations).pop();
+    await expect(resolve()).rejects.toThrow('CONTACT_ORGANIZATION_MISMATCH');
+    expect(rows(customerContacts)).toHaveLength(1);
+    expect(rows(organizations)).toHaveLength(0);
+});
