@@ -1,3 +1,4 @@
+import { phoneKeys } from '@/infra/pii/phone';
 import { inboundMessageDedupRepository } from '@/infra/repositories/inbound-message-dedup.repository';
 import { messageRepository } from '@/infra/repositories/message.repository';
 import { endUserConsentRepository } from '@/infra/repositories/end-user-consent.repository';
@@ -109,7 +110,11 @@ export const whatsappInboundOrchestrator = {
         const messageText = sanitizeMessage(rawBodyText);
 
         // 2. LGPD Consent Check
-        const userConsent = await endUserConsentRepository.getConsent(tenantId, fromHash);
+        const keys = phoneKeys(fromE164, tenantId);
+        const userConsent = await endUserConsentRepository.getConsent(tenantId, fromHash, keys.conversation);
+        if (userConsent?.consentGiven === false && userConsent.phoneHash && userConsent.phoneHash !== fromHash) {
+            return { type: 'ACK_ONLY' };
+        }
         const hasConsent = userConsent?.consentGiven === true;
 
         if (!hasConsent) {

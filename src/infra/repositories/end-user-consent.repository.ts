@@ -1,17 +1,18 @@
-import { eq, and, sql } from 'drizzle-orm';
+import { eq, and, sql, inArray } from 'drizzle-orm';
 import { getDb } from '../db';
 import { endUserConsents, userConsentsLog } from '../../drizzle/schema';
 import { randomUUID } from 'crypto';
 
 export const endUserConsentRepository = {
-    async getConsent(tenantId: string, phoneHash: string) {
+    async getConsent(tenantId: string, phoneHash: string, aliases: string[] = []) {
         const db = await getDb();
-        const [record] = await db
-            .select()
-            .from(endUserConsents)
-            .where(and(eq(endUserConsents.tenantId, tenantId), eq(endUserConsents.phoneHash, phoneHash)))
-            ;
-        return record || null;
+        const records = await db.select().from(endUserConsents).where(and(
+            eq(endUserConsents.tenantId, tenantId),
+            inArray(endUserConsents.phoneHash, [phoneHash, ...aliases]),
+        ));
+        // A legacy grant alone cannot authorize v1. Never discard a conflicting denial.
+        return records.find(row => !row.consentGiven) ??
+            records.find(row => row.phoneHash === phoneHash) ?? null;
     },
 
     async recordOptIn(tenantId: string, phoneHash: string, source: string, ipHash?: string) {
@@ -59,18 +60,9 @@ export const endUserConsentRepository = {
         const now = new Date();
 
         await db.transaction(async (tx) => {
-            await tx
-                .update(endUserConsents)
-                .set({
-                    consentGiven: false,
-                    updatedAt: now,
-                })
-                .where(
-                    and(
-                        eq(endUserConsents.tenantId, tenantId),
-                        eq(endUserConsents.phoneHash, phoneHash)
-                    )
-                );
+            await tx.insert(endUserConsents).values({
+                tenantId, phoneHash, consentGiven: false, updatedAt: now, consentSource: source,
+            }).onDuplicateKeyUpdate({ set: { consentGiven: false, updatedAt: now, consentSource: source } });
 
             await tx.insert(userConsentsLog).values({
                 id: randomUUID(),

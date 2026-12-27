@@ -182,7 +182,7 @@ async function updateMessageRow(row: MessageBackfillRow): Promise<{ updated: boo
       from_phone = ${REDACTED_PHONE_PLACEHOLDER},
       body_encrypted = ${bodyEncrypted},
       body = ${bodyPlaceholder}
-    WHERE message_sid = ${row.message_sid}
+    WHERE tenant_id = ${tenantId} AND message_sid = ${row.message_sid}
   `);
 
   return { updated: extractAffectedRows(result) > 0, skipped: false };
@@ -218,7 +218,7 @@ async function updateFunnelRow(row: FunnelBackfillRow): Promise<{ updated: boole
       phone_hash = ${hash},
       phone_encrypted = ${phoneEncrypted},
       phone_number = ${REDACTED_PHONE_PLACEHOLDER}
-    WHERE id = ${row.id}
+    WHERE tenant_id = ${tenantId} AND id = ${row.id}
   `);
 
   return { updated: extractAffectedRows(result) > 0, skipped: false };

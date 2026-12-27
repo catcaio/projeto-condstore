@@ -198,8 +198,8 @@ describe('MessageRepository.getLastMessages', () => {
         });
 
         const inserted = mockDb.values.mock.calls[0]?.[0];
-        expect(inserted.fromPhoneHash).toMatch(/^[a-f0-9]{64}$/);
-        expect(inserted.phoneHash).toMatch(/^[a-f0-9]{64}$/);
+        expect(inserted.fromPhoneHash).toMatch(/^v1:[a-f0-9]{60}$/);
+        expect(inserted.phoneHash).toMatch(/^v1:[a-f0-9]{60}$/);
         expect(inserted.phoneEncrypted).toMatch(/^v1:/);
         expect(inserted.body).toBe('[encrypted:16]');
         expect(inserted.bodyEncrypted).toMatch(/^v1:/);

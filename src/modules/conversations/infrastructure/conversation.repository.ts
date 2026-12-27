@@ -1,3 +1,6 @@
+import { decryptString } from '@/infra/pii/crypto';
+import { phoneKeys } from '@/infra/pii/phone';
+import { withIdentityLock } from '@/modules/customers/identity-resolver/identity-resolver.service';
 import { eq, and, desc, sql, inArray, gt, asc, ne } from 'drizzle-orm';
 import { getDb, withTenantNotDeleted } from '@/infra/db';
 import {
@@ -46,61 +49,67 @@ export const conversationRepository = {
         phoneEncrypted: string,
         identity?: { customerId?: string | null; organizationId?: string | null }
     ): Promise<ConversationRecord> {
-        const db = await getDb();
-
-        const [existing] = await db.select()
-            .from(conversations)
-            .where(
-                and(
-                    eq(conversations.tenantId, tenantId),
-                    eq(conversations.phoneHash, phoneHash),
-                    inArray(conversations.status, ['new', 'triaged', 'awaiting_human', 'operator_active', 'draft_ready', 'approved', 'sent', 'delivered'])
+        const keys = phoneKeys(decryptString(phoneEncrypted), tenantId);
+        if (keys.hash !== phoneHash) throw new Error('PHONE_IDENTITY_MISMATCH');
+        return withIdentityLock(tenantId, async db => {
+            const active = await db.select()
+                .from(conversations)
+                .where(
+                    and(
+                        eq(conversations.tenantId, tenantId),
+                        inArray(conversations.phoneHash, keys.conversation),
+                        inArray(conversations.status, ['new', 'triaged', 'awaiting_human', 'operator_active', 'draft_ready', 'approved', 'sent', 'delivered'])
+                    )
                 )
-            )
-            .orderBy(desc(conversations.lastMessageAt))
-            .limit(1);
-
-        if (existing) {
-            if (!existing.customerId && identity?.customerId) {
-                await db.update(conversations)
-                    .set({
-                        customerId: identity.customerId,
-                        organizationId: identity.organizationId ?? null,
-                    })
-                    .where(and(eq(conversations.tenantId, tenantId), eq(conversations.id, existing.id)));
-
-                const [updated] = await db.select().from(conversations)
-                    .where(and(eq(conversations.tenantId, tenantId), eq(conversations.id, existing.id)))
-                    .limit(1);
-
-                if (updated) return updated;
+                .orderBy(desc(conversations.lastMessageAt))
+                .limit(2);
+            const [existing] = active;
+            if (active.length > 1 || (existing?.customerId && identity?.customerId && existing.customerId !== identity.customerId)) {
+                throw new Error('AMBIGUOUS_CONVERSATION');
             }
 
-            return existing;
-        }
+            if (existing) {
+                if (!existing.customerId && identity?.customerId) {
+                    await db.update(conversations)
+                        .set({
+                            customerId: identity.customerId,
+                            organizationId: identity.organizationId ?? null,
+                        })
+                        .where(and(eq(conversations.tenantId, tenantId), eq(conversations.id, existing.id)));
 
-        const { randomUUID } = await import('crypto');
-        const id = randomUUID();
+                    const [updated] = await db.select().from(conversations)
+                        .where(and(eq(conversations.tenantId, tenantId), eq(conversations.id, existing.id)))
+                        .limit(1);
 
-        await db.insert(conversations).values({
-            id,
-            tenantId,
-            phoneHash,
-            phoneEncrypted,
-            customerId: identity?.customerId ?? null,
-            organizationId: identity?.organizationId ?? null,
-            status: 'new',
-            channel: 'WHATSAPP',
-            assignedTo: null,
+                    if (updated) return updated;
+                }
+
+                return existing;
+            }
+
+            const { randomUUID } = await import('crypto');
+            const id = randomUUID();
+
+            await db.insert(conversations).values({
+                id,
+                tenantId,
+                phoneHash,
+                phoneEncrypted,
+                customerId: identity?.customerId ?? null,
+                organizationId: identity?.organizationId ?? null,
+                status: 'new',
+                channel: 'WHATSAPP',
+                assignedTo: null,
+            });
+
+            const [newConv] = await db.select()
+                .from(conversations)
+                .where(and(eq(conversations.tenantId, tenantId), eq(conversations.id, id)))
+                .limit(1);
+
+            if (!newConv) throw new Error('Failed to create conversation');
+            return newConv;
         });
-
-        const [newConv] = await db.select()
-            .from(conversations)
-            .where(and(eq(conversations.tenantId, tenantId), eq(conversations.id, id)))
-            .limit(1);
-
-        if (!newConv) throw new Error('Failed to create conversation');
-        return newConv;
     },
 
     async listConversations(tenantId: string, filter: ConversationListFilter): Promise<ConversationRecord[]> {

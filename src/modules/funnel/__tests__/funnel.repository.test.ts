@@ -55,7 +55,7 @@ describe('FunnelRepository', () => {
             tenantId: input.tenantId,
             stage: input.stage,
             phoneNumber: '[redacted]',
-            phoneHash: expect.stringMatching(/^[a-f0-9]{64}$/),
+            phoneHash: expect.stringMatching(/^v1:[a-f0-9]{60}$/),
             phoneEncrypted: expect.stringMatching(/^v1:/),
             sessionId: input.sessionId,
         }));

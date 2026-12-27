@@ -1,11 +1,11 @@
 import { getDb } from '../db';
-import { eq, desc, and, sql } from 'drizzle-orm';
+import { eq, desc, and, sql, inArray } from 'drizzle-orm';
 import { messages, type NewMessageRecord } from '../../drizzle/schema';
 import { logger } from '../logger';
 import { ErrorCode, InfrastructureError } from '../errors';
 import { redisClient } from '../redis.client';
 import { encryptString, decryptString, isEncryptedString } from '../pii/crypto';
-import { hashPhoneForTenant } from '../pii/phone';
+import { hashPhoneForTenant, phoneKeys } from '../pii/phone';
 import { planEnforcementService } from '@/modules/finops';
 import { getStartOfDayInMetricsTimezone } from '@/modules/metrics/timezone';
 
@@ -43,7 +43,7 @@ function resolveStoredBody(row: { body: string; bodyEncrypted?: string | null },
 
 async function queryLastMessagesByPhoneHash(
     tenantId: string,
-    hashedPhone: string,
+    hashedPhone: string[],
     limit: number,
 ) {
     const db = await getDb();
@@ -57,7 +57,7 @@ async function queryLastMessagesByPhoneHash(
             createdAt: messages.createdAt,
         })
         .from(messages)
-        .where(and(eq(messages.tenantId, tenantId), eq(messages.phoneHash, hashedPhone)))
+        .where(and(eq(messages.tenantId, tenantId), inArray(messages.phoneHash, hashedPhone)))
         .orderBy(desc(messages.createdAt))
         .limit(limit);
 }
@@ -196,7 +196,7 @@ export class MessageRepository {
                 createdAt: unknown;
             }> = [];
             try {
-                const hashedPhone = hashPhoneForTenant(phoneNumber, tenantId).hash;
+                const hashedPhone = phoneKeys(phoneNumber, tenantId).message;
                 rows = await queryLastMessagesByPhoneHash(tenantId, hashedPhone, limit);
             } catch (hashError) {
                 logger.warn('getLastMessages phone hash generation failed', {

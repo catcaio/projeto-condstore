@@ -1,7 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { resolveCustomerByPhone } from './identity-resolver.service';
 import { getDb } from '@/infra/db';
-import { normalizePhone, hashPhone } from '@/lib/phone/normalize-phone';
 
 vi.mock('@/infra/db', () => {
     const mockSelect = vi.fn();
@@ -64,7 +63,7 @@ describe('Identity Resolver Service', () => {
         expect(result).toBeNull();
     });
 
-    it('handles query failures gracefully', async () => {
+    it('propagates query failures instead of reporting absence', async () => {
         const mockWhere = vi.fn().mockReturnValue({
             limit: vi.fn().mockRejectedValue(new Error('DB connection failed'))
         });
@@ -72,7 +71,6 @@ describe('Identity Resolver Service', () => {
         const dbInstance = await getDb();
         (dbInstance.select as any).mockReturnValue({ from: mockFrom });
 
-        const result = await resolveCustomerByPhone(tenantId, rawPhone);
-        expect(result).toBeNull();
+        await expect(resolveCustomerByPhone(tenantId, rawPhone)).rejects.toThrow('DB connection failed');
     });
 });

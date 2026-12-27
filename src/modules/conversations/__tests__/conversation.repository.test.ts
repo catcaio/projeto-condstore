@@ -1,3 +1,5 @@
+import { encryptString } from '@/infra/pii/crypto';
+import { phoneKeys } from '@/infra/pii/phone';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import * as dbInfra from '@/infra/db';
 import { conversationRepository } from '@/modules/conversations/infrastructure/conversation.repository';
@@ -67,30 +69,32 @@ describe('conversationRepository.findOrCreateConversationByPhone', () => {
     });
 
     it.each(['sent', 'delivered'])('reuses an existing conversation in %s status for the same phone', async (status) => {
+        const keys = phoneKeys('1130000000', 'tenant-1');
         const existingConversation = {
             id: 'conv-1',
             tenantId: 'tenant-1',
-            phoneHash: 'hash-1',
-            phoneEncrypted: 'enc-1',
+            phoneHash: keys.conversation[1],
+            phoneEncrypted: encryptString(keys.e164),
             status,
         };
 
         const limitMock = vi.fn().mockResolvedValueOnce([existingConversation]);
         const orderByMock = vi.fn().mockReturnValue({ limit: limitMock });
-        const whereMock = vi.fn().mockReturnValue({ orderBy: orderByMock });
+        const whereMock = vi.fn().mockReturnValue({ orderBy: orderByMock, for: async () => [{ id: "tenant-1" }] });
         const fromMock = vi.fn().mockReturnValue({ where: whereMock });
         const selectMock = vi.fn().mockReturnValue({ from: fromMock });
         const insertMock = vi.fn();
 
         vi.mocked(dbInfra.getDb).mockResolvedValue({
+            transaction: async function (work: Function) { return work(this); },
             select: selectMock,
             insert: insertMock,
         } as any);
 
         const result = await conversationRepository.findOrCreateConversationByPhone(
             'tenant-1',
-            'hash-1',
-            'enc-1'
+            keys.hash,
+            existingConversation.phoneEncrypted
         );
 
         expect(result).toEqual(existingConversation);

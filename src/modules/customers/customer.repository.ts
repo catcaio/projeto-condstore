@@ -1,8 +1,9 @@
 import { db } from '@/db/client';
-import { eq, and, desc, isNotNull, or, ne } from 'drizzle-orm';
+import { eq, and, desc, isNotNull, inArray, ne } from 'drizzle-orm';
 import { customers, customerContacts, organizations, orders, freightSimulations } from '@/drizzle/schema';
 import { createHash } from 'node:crypto';
-import { normalizePhone } from '@/lib/phone';
+import { normalizePhone } from '@/infra/pii/e164';
+import { phoneKeys } from '@/infra/pii/phone';
 import { decryptString } from '@/infra/pii/crypto';
 import { withTenantNotDeleted } from '@/infra/db';
 
@@ -96,44 +97,10 @@ export async function getCustomerWithContext(tenantId: string, customerId: strin
     };
 }
 
-function digitsOnly(value: string): string {
-    return value.replace(/\D/g, '');
-}
-
-function phonesMatch(inputPhone: string, candidatePhone: string): boolean {
-    const normalizedInput = normalizePhone(inputPhone);
-    const normalizedCandidate = normalizePhone(candidatePhone);
-
-    if (!normalizedInput || !normalizedCandidate) {
-        return false;
-    }
-
-    if (normalizedInput === normalizedCandidate) {
-        return true;
-    }
-
-    const inputDigits = digitsOnly(normalizedInput);
-    const candidateDigits = digitsOnly(normalizedCandidate);
-
-    if (!inputDigits || !candidateDigits) {
-        return false;
-    }
-
-    return (
-        inputDigits === candidateDigits ||
-        inputDigits.endsWith(candidateDigits) ||
-        candidateDigits.endsWith(inputDigits)
-    );
-}
-
 export async function findCustomerReferenceByPhone(tenantId: string, phone: string) {
     const normalizedPhone = normalizePhone(phone);
-    const phoneDigits = digitsOnly(normalizedPhone);
-    const phoneSuffix = phoneDigits.slice(-8);
-
-    if (!normalizedPhone || !phoneDigits || phoneSuffix.length < 8) {
-        return null;
-    }
+    if (!normalizedPhone) return null;
+    const keys = phoneKeys(normalizedPhone, tenantId);
 
     const candidates = await db
         .select({
@@ -153,36 +120,13 @@ export async function findCustomerReferenceByPhone(tenantId: string, phone: stri
             and(
                 eq(customerContacts.tenantId, tenantId),
                 isNotNull(customerContacts.phoneHash),
-                or(
-                    eq(customerContacts.phoneHash, hashPhone(normalizedPhone)),
-                    eq(customerContacts.phoneHash, hashPhone('55' + normalizedPhone)),
-                    eq(customerContacts.phoneHash, hashPhone('+' + normalizedPhone)),
-                    eq(customerContacts.phoneHash, hashPhone('+55' + normalizedPhone))
-                ),
+                inArray(customerContacts.phoneHash, keys.contact),
             ),
         )
-        .limit(25);
+        .limit(2);
 
-    const matches = candidates.filter((candidate) => {
-        if (!candidate.phoneEncrypted) {
-            return false;
-        }
-
-        const phone = safeDecrypt(candidate.phoneEncrypted);
-        return phone !== null && phonesMatch(normalizedPhone, phone);
-    });
-
-    const uniqueMatches = new Map(
-        matches.map((match) => [
-            match.customerId,
-            {
-                customerId: match.customerId,
-                organizationId: match.organizationId,
-            },
-        ]),
-    );
-
-    return uniqueMatches.size === 1
-        ? Array.from(uniqueMatches.values())[0]
-        : null;
+    if (candidates.length !== 1) return null;
+    const { customerId, organizationId, phoneEncrypted } = candidates[0];
+    if (normalizePhone(safeDecrypt(phoneEncrypted)) !== normalizedPhone) return null;
+    return { customerId, organizationId };
 }

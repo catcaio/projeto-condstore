@@ -1,4 +1,5 @@
-import { and, desc, eq, sql, or, isNull, ne } from 'drizzle-orm';
+import { phoneKeys } from '@/infra/pii/phone';
+import { and, desc, eq, inArray, sql, or, isNull, ne } from 'drizzle-orm';
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAdmin } from '@/infra/auth/guards';
 import { getDb, withTenantIdNotDeleted, withTenantNotDeleted } from '@/infra/db';
@@ -122,27 +123,20 @@ export async function GET(request: NextRequest, context: { params: Promise<{ id:
         let upcomingTasks: typeof crmTasks.$inferSelect[] = [];
 
         try {
-            frankSession = await loadFrankSessionSafely(tenantId, conversation.phoneHash, requestId);
-
-            const [contactResult] = conversation.phoneHash
-                ? await db
-                    .select()
-                    .from(customerContacts)
-                    .where(and(eq(customerContacts.tenantId, tenantId), eq(customerContacts.phoneHash, conversation.phoneHash)))
-                    .limit(1)
-                : conversation.customerId
-                    ? await db
-                        .select()
-                        .from(customerContacts)
-                        .where(
-                            and(
-                                eq(customerContacts.tenantId, tenantId),
-                                eq(customerContacts.customerId, conversation.customerId),
-                            ),
-                        )
-                        .limit(1)
-                    : [];
-            contact = contactResult ?? null;
+            const phone = safeDecryptConversationPhone(conversation.phoneEncrypted, requestId, conversationId);
+            const keys = phone ? phoneKeys(phone, tenantId) : null;
+            if (keys && conversation.phoneHash && !keys.conversation.includes(conversation.phoneHash)) {
+                throw new Error('PHONE_IDENTITY_MISMATCH');
+            }
+            const contacts = keys || conversation.customerId
+                ? await db.select().from(customerContacts).where(and(
+                    eq(customerContacts.tenantId, tenantId),
+                    keys ? inArray(customerContacts.phoneHash, keys.contact) : undefined,
+                    conversation.customerId ? eq(customerContacts.customerId, conversation.customerId) : undefined,
+                )).limit(2) : [];
+            if (contacts.length > 1) throw new Error('AMBIGUOUS_CONTACT');
+            contact = contacts[0] ?? null;
+            frankSession = await loadFrankSessionSafely(tenantId, keys?.hash ?? conversation.phoneHash, requestId);
 
             resolvedCustomerId = conversation.customerId ?? contact?.customerId ?? frankSession?.customerId ?? null;
             resolvedOrganizationId =
