@@ -37,7 +37,7 @@ beforeEach(() => {
         [messages, [{ messageSid: 'old', phoneHash: keys.message[1], phoneEncrypted: encrypted },
             { messageSid: 'new', phoneHash: keys.hash, phoneEncrypted: encrypted }]],
         [freightFunnelEvents, [{ id: 'event', phoneHash: keys.hash, phoneEncrypted: encrypted }]],
-        [endUserConsents, [{ phoneHash: keys.conversation[1], consentGiven: false }]],
+        [endUserConsents, [{ phoneHash: keys.conversation[1], consentGiven: false }, { phoneHash: keys.hash, consentGiven: false }]],
     ]);
     function params(where: SQL) {
         const values = new MySqlDialect().sqlToQuery(where).params;
@@ -91,4 +91,25 @@ it('blocks export and deletion for shared contacts and failed queries', async ()
     expect((await DELETE(request(), ctx)).status).toBe(500);
     expect(deleted).not.toHaveBeenCalled();
     expect(vectorPurgeService.deleteEmbeddingsByUser).not.toHaveBeenCalled();
+});
+
+it('reports pending vectors and permits a retry', async () => {
+    vi.mocked(vectorPurgeService.deleteEmbeddingsByUser).mockResolvedValueOnce(false);
+    const response = await DELETE(request(), ctx);
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({ status: 'vector_cleanup_pending' });
+    const calls = deleted.mock.calls.length;
+    const retry = new NextRequest('http://localhost/', {
+        method: 'DELETE', body: JSON.stringify({ phoneHash: keys.hash, retryVectors: true }),
+    });
+    expect((await DELETE(retry, ctx)).status).toBe(200);
+    expect(deleted).toHaveBeenCalledTimes(calls);
+});
+
+it('rejects mixed organization and phone requests before changing either scope', async () => {
+    const mixed = new NextRequest('http://localhost/', {
+        method: 'DELETE', body: JSON.stringify({ phoneHash: keys.hash, organizationId: 'other' }),
+    });
+    expect((await DELETE(mixed, ctx)).status).toBe(400);
+    expect(deleted).not.toHaveBeenCalled();
 });

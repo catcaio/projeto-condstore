@@ -1,3 +1,6 @@
+import { getDb } from '@/infra/db';
+import { readPhoneSnapshot, type PrivacyTx } from './phone-snapshot';
+import { planTransition } from './phone-transition';
 import { sql } from 'drizzle-orm';
 
 export function retentionCutoff(days: string, now = Date.now()) {
@@ -19,4 +22,12 @@ export function retentionPredicate(tenantId: string, cutoff: Date) {
              WHERE e.tenant_id = m.tenant_id AND e.phone_hash = m.phone_hash AND e.consent_given = false)
         AND EXISTS (SELECT 1 FROM user_consents_log l
              WHERE l.tenant_id = m.tenant_id AND l.phone_hash = m.phone_hash AND l.consent_given = false)`;
+}
+
+export async function withRetentionSnapshot<T>(tenant: string, work: (tx: PrivacyTx) => Promise<T>) {
+    return (await getDb()).transaction(async tx => {
+        const { report } = planTransition(tenant, await readPhoneSnapshot(tenant, tx));
+        if (report.conflicts || report.unrecoverable || report.pending) throw new Error('UNRESOLVED_TRANSITION');
+        return work(tx);
+    }, { isolationLevel: 'serializable' });
 }

@@ -85,6 +85,6 @@ describe('LGPD Purge User Route (Customer Central)', () => {
         // Assert anonymizations (timeline)
         expect(mockTx.update).toHaveBeenCalled();
         expect(mockTx.set).toHaveBeenCalledWith({ messagePublic: '[REDACTED]', metadataJson: null });
-        expect(data.message).toBe('User permanently forgotten');
+        expect(data.message).toBe('Requested SQL cleanup completed');
     });
 });

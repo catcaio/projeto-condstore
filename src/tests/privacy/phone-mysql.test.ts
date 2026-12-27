@@ -1,0 +1,109 @@
+import { describe, it, expect, vi, afterAll } from 'vitest';
+import mysql from 'mysql2/promise';
+import { drizzle } from 'drizzle-orm/mysql2';
+import { NextRequest } from 'next/server';
+import { phoneKeys } from '@/infra/pii/phone';
+import { encryptString } from '@/infra/pii/crypto';
+import { POST } from '@/app/api/tenants/[tenantId]/privacy/export-user/route';
+import { POST as admin } from '@/app/api/tenants/[tenantId]/privacy/[action]/route';
+import { DELETE } from '@/app/api/tenants/[tenantId]/privacy/purge-user/route';
+import { endUserConsentRepository as consent } from '@/infra/repositories/end-user-consent.repository';
+import { sql } from 'drizzle-orm';
+import { withRetentionSnapshot, retentionPredicate } from '@/modules/privacy/retention';
+import { randomUUID } from 'node:crypto';
+
+vi.mock('@/infra/db', () => ({ getDb: async () => db }));
+vi.mock('@/infra/auth/tenant-route-guard', () => ({
+    requireSessionTenantMatch: async () => ({ ok: true, sessionUser: {role:'admin'} }),
+    requireAdminSession: async () => ({ ok: true, tenantId: tenant }),
+}));
+const vector = vi.fn().mockResolvedValue(true);
+vi.mock('@/modules/privacy/vector-purge.service', () => ({
+    vectorPurgeService: { deleteEmbeddingsByUser: (...args: unknown[]) => vector(...args) },
+}));
+// Only the disposable loopback server provisioned alongside the CAS tests.
+const target = process.env.TEST_DATABASE_URL ? new URL(process.env.TEST_DATABASE_URL) : null;
+if (target && (target.protocol !== 'mysql:' || target.hostname !== '127.0.0.1' ||
+    !target.port || target.pathname !== '/cas_test' || target.search)) throw Error('Disposable MySQL required');
+const pool = mysql.createPool({ host: '127.0.0.1', port: Number(target?.port),
+    user: target?.username, password: target?.password, database: 'privacy_test' });
+const db = drizzle(pool);
+const tenant = randomUUID();
+const keys = phoneKeys('1130000000',tenant);
+const cipher = encryptString(keys.e164);
+const ctx = { params: Promise.resolve({ tenantId: tenant }) };
+const request = () => new NextRequest('http://localhost/', { method:'POST', body:JSON.stringify({phoneHash: keys.hash}) });
+const query = async (sql:string, args: string[] = []) => (await pool.query<mysql.RowDataPacket[]>(sql,args))[0];
+const add = () => query("insert into customer_contacts(id,tenant_id,customer_id,name,phone_hash,phone_encrypted) values(uuid(),?,?,'fixture',?,?)",[tenant,tenant,keys.hash,cipher]);
+afterAll(()=>pool.end());
+describe.runIf(!!target)('MySQL privacy lifecycle', () => {
+    it('isolates transcript and consent history and rolls back SQL before vectors', async ()=>{
+        await add();
+        await query('insert into conversations(id,tenant_id,phone_hash,phone_encrypted) values(?,?,?,?)',[tenant,tenant,keys.hash,cipher]);
+        for(const t of [tenant,randomUUID()]){
+            await query("insert into conversation_messages(id,tenant_id,conversation_id,direction,source,message) values(uuid(),?,?,'inbound','fixture',?)",[t,tenant,t]);
+            await query("insert into messages(message_sid,tenant_id,phone_hash,from_phone_hash,phone_encrypted,body,raw_payload,created_at) values(uuid(),?,?,?,?,'fixture','{}','2020-01-01')",[t,keys.hash,keys.hash,cipher]);
+            await consent.revokeConsent(t,keys.hash,'fixture');
+        }
+        await query("update conversations set organization_id='other' where tenant_id=?",[tenant]);
+        expect.soft((await POST(request(),ctx)).status).toBe(409);
+        await query('update conversations set organization_id=null where tenant_id=?',[tenant]);
+        const {data} = await (await POST(request(),ctx)).json();
+        expect.soft(data?.conversationMessages?.map((m:{body:string})=>m.body)).toEqual([tenant]);
+        expect.soft(data?.consentHistory).toHaveLength(1);
+        const original = db.transaction.bind(db);
+        const rollback = vi.spyOn(db,'transaction').mockImplementation(async (work,config)=> original(async tx=>{
+            const result = await work(tx);
+            if(config?.accessMode !== 'read only') throw Error('rollback fixture');
+            return result;
+        },config));
+        expect((await DELETE(request(),ctx)).status).toBe(500);
+        rollback.mockRestore();
+        expect.soft(vector).not.toHaveBeenCalled();
+        expect(await query('select 1 from messages where phone_hash=?',[keys.hash])).toHaveLength(2);
+    });
+    it('protects retention against a change of encrypted source',async ()=>{
+        let update: ReturnType<typeof query> | undefined;
+        await withRetentionSnapshot(tenant, async tx => {
+            update = query("update customer_contacts set phone_encrypted='invalid' where tenant_id=?",[tenant]);
+            const state = await Promise.race([update.then(()=> 'updated'),new Promise(resolve=>setTimeout(()=>resolve('waiting'),150))]);
+            expect.soft(state).toBe('waiting');
+            const [rows] = await tx.execute(sql`select count(*) as eligible from messages m where ${retentionPredicate(tenant,new Date())}`);
+            expect(rows).toMatchObject([{eligible:1}]);
+        });
+        await update;
+        await expect(withRetentionSnapshot(tenant, async () => true)).rejects.toThrow('UNRESOLVED_TRANSITION');
+        await query('update customer_contacts set phone_encrypted=? where tenant_id=?',[cipher,tenant]);
+    });
+    it('includes verified consent logs whose state row is missing', async () => {
+        await query("insert into user_consents_log(id,tenant_id,phone_hash,consent_given) values(uuid(),?,?,0)",[tenant,keys.contact[2]]);
+        const response = await POST(request(),ctx);
+        expect((await response.json()).data.consentHistory).toHaveLength(2);
+    });
+    it('serializes administrative revocation and rejects an older opt-in', async () => {
+        await query("insert into tenants(id,name,twilio_number) values(?,'fixture',?)",[tenant,tenant.slice(0,20)]);
+        const [contact] = await query("select id from customer_contacts where tenant_id=?",[tenant]);
+        const inbound = { phone: keys.e164, contactId:contact.id, receivedAt:Date.now()-5000, isNew:false };
+        const action = (action:string) => admin(request(),{params:Promise.resolve({tenantId:tenant,action})});
+        expect((await action('revoke')).status).toBe(200);
+        expect((await action('revoke')).status).toBe(200);
+        expect(await consent.recordOptIn(tenant,keys.hash,'fixture',inbound)).toBe(false);
+        expect((await (await action('export')).json()).consentStatus).toBe('Revoked/Denied');
+    });
+    it('prevents concurrent associations during erasure',async ()=>{
+        const revoke = consent.revokeIdentities.bind(consent);
+        let pending: ReturnType<typeof add> | undefined;
+        const spy = vi.spyOn(consent,'revokeIdentities').mockImplementationOnce(async (...args)=>{
+            const result = await revoke(...args);
+            pending = add();
+            const state = await Promise.race([pending.then(()=> 'inserted'),new Promise(resolve=>setTimeout(()=>resolve('waiting'),150))]);
+            expect.soft(state).toBe('waiting');
+            return result;
+        });
+        expect((await DELETE(request(),ctx)).status).toBe(200);
+        spy.mockRestore();
+        await pending;
+        expect((await DELETE(request(),ctx)).status).toBe(409);
+        expect(await query('select 1 from messages where phone_hash=?',[keys.hash])).toHaveLength(1);
+    });
+});
