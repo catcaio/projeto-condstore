@@ -107,3 +107,42 @@ describe.runIf(!!target)('MySQL privacy lifecycle', () => {
         expect(await query('select 1 from messages where phone_hash=?',[keys.hash])).toHaveLength(1);
     });
 });
+
+vi.mock('@/modules/crm/server', () => ({ crmService: { projectMessageActivity: vi.fn() } }));
+vi.mock('@/services/ecosystem-events.service', () => ({ ecosystemEventsService: { emitEvent: vi.fn().mockResolvedValue(undefined) } }));
+vi.mock('@/infra/redis.client', () => ({ redisClient: { isAvailable: () => false } }));
+vi.mock('@/modules/finops', () => ({ planEnforcementService: { invalidateCache: vi.fn() } }));
+
+it.runIf(!!target)('rechecks a revocation committed while inbound is in flight before either write', async () => {
+    const { messageService } = await import('@/modules/conversations/application/orchestration/message.service');
+    const { customerResolutionService } = await import('@/modules/customers/customer-resolution.service');
+    const { conversationRepository } = await import('@/modules/conversations/infrastructure/conversation.repository');
+    const t = randomUUID();
+    const phone = phoneKeys('1130000000', t);
+    await query("insert into tenants(id,name,twilio_number) values(?,'fixture',?)",[t,t.slice(0,20)]);
+    const identity = await customerResolutionService.resolveOrCreateCustomer(t,phone.e164);
+    const thread = await conversationRepository.findOrCreateConversationByPhone(t,phone.hash,cipher,identity);
+    expect(await consent.recordOptIn(t,phone.hash,'fixture',{
+        ...identity,phone:phone.e164,receivedAt:Date.now(),
+    })).toBe(true);
+    const receive = () => messageService.processInbound({
+        ...identity,contactId:identity.contactId!,tenantId:t,conversationId:thread.id,messageSid:randomUUID(),
+        fromPhone:phone.e164,toPhone:'fixture',message:'fixture',intent:'UNKNOWN',intentConfidence:null,rawPayload:'{}',
+    });
+    await receive();
+    expect((await consent.getConsent(t,phone.hash))?.consentGiven).toBe(true);
+    let inbound: Promise<string> | undefined;
+    await db.transaction(async tx => {
+        await consent.revokeIdentities(t, [phone.hash], 'fixture', tx);
+        inbound = receive().then(() => 'stored', (err: Error) => err.message);
+        await new Promise(resolve=>setTimeout(resolve,100));
+    });
+    expect.soft(await inbound).toBe('INBOUND_CONSENT_CHANGED');
+    // Simulate the analytics mirror resuming after a committed revocation.
+    const { messageRepository } = await import('@/infra/repositories/message.repository');
+    await messageRepository.saveInboundMessage({
+        tenantId: t, messageSid: randomUUID(), fromPhone: phone.e164, body: 'fixture', rawPayload: '{}',
+    }, true);
+    expect.soft(await query('select 1 from messages where tenant_id=?',[t])).toHaveLength(1);
+    expect(await query('select 1 from conversation_messages where tenant_id=?',[t])).toHaveLength(1);
+});

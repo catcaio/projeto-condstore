@@ -9,8 +9,8 @@ import { randomUUID } from 'crypto';
 type Transaction = Parameters<Parameters<Awaited<ReturnType<typeof getDb>>['transaction']>[0]>[0];
 
 export const endUserConsentRepository = {
-    async getConsent(tenantId: string, phoneHash: string, aliases: string[] = []) {
-        const db = await getDb();
+    async getConsent(tenantId: string, phoneHash: string, aliases: string[] = [], transaction?: Transaction) {
+        const db = transaction ?? await getDb();
         // Hash-only readers must not bypass revocations under other versions.
         if (!aliases.length) {
             if (!phoneHash.startsWith('v1:')) return null;

@@ -1,3 +1,4 @@
+import { endUserConsentRepository } from './end-user-consent.repository';
 import { getDb } from '../db';
 import { eq, desc, and, sql, inArray } from 'drizzle-orm';
 import { messages, type NewMessageRecord } from '../../drizzle/schema';
@@ -68,7 +69,7 @@ export class MessageRepository {
      * If the messageSid already exists, the insert is silently skipped (no error).
      * REQUIRES tenant_id - will not work without it.
      */
-    async saveInboundMessage(record: Omit<NewMessageRecord, 'fromPhoneHash' | 'phoneHash' | 'phoneEncrypted' | 'toPhone'> & { fromPhone: string, toPhone?: string | null }): Promise<void> {
+    async saveInboundMessage(record: Omit<NewMessageRecord, 'fromPhoneHash' | 'phoneHash' | 'phoneEncrypted' | 'toPhone'> & { fromPhone: string, toPhone?: string | null }, requireConsent = false): Promise<void> {
         // Enforce tenant_id requirement
         if (!record.tenantId) {
             throw new InfrastructureError(
@@ -99,7 +100,20 @@ export class MessageRepository {
             };
 
             // Idempotency via unique constraint (messageSid is PK)
-            await db.insert(messages).values(recordToPersist);
+            if (requireConsent) {
+                // A purge can commit between the operational timeline and this best-effort mirror.
+                const keys = phoneKeys(e164, record.tenantId);
+                const written = await db.transaction(async tx => {
+                    const decision = await endUserConsentRepository.getConsent(record.tenantId, hash,
+                        [...keys.contact, ...keys.message], tx);
+                    if (!decision?.consentGiven) return false;
+                    await tx.insert(messages).values(recordToPersist);
+                    return true;
+                }, { isolationLevel: 'serializable' });
+                if (!written) return;
+            } else {
+                await db.insert(messages).values(recordToPersist);
+            }
 
             if (redisClient.isAvailable()) {
                 await redisClient.del(`cockpit:metrics:${record.tenantId}`);
