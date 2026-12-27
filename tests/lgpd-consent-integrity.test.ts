@@ -18,6 +18,7 @@ vi.mock('../src/infra/vector/qdrant.client', () => ({
 vi.mock('../src/infra/repositories/end-user-consent.repository', () => ({
     endUserConsentRepository: {
         getConsent: vi.fn(),
+        incrementBlockedAttempts: vi.fn().mockResolvedValue(undefined),
     }
 }));
 
@@ -86,6 +87,7 @@ describe('LGPD Consent Integrity - Vector Purge & Retrieval Block', () => {
             });
 
             expect(endUserConsentRepository.getConsent).toHaveBeenCalledWith(tenantId, phoneHash);
+            expect(endUserConsentRepository.incrementBlockedAttempts).toHaveBeenCalledWith(tenantId, phoneHash);
             expect(result.chunks).toHaveLength(0);
             expect(result.docs).toHaveLength(0);
             expect(result.chat).toHaveLength(0);
