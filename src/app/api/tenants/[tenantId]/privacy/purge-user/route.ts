@@ -1,10 +1,11 @@
+import { privacyKeys } from '@/modules/privacy/phone-snapshot';
 import { NextRequest, NextResponse } from "next/server";
 import { getDb } from "@/infra/db";
 import {
     messages, freightFunnelEvents,
     organizations, sites, customerAccounts, customerTimelineEvents, deliveryProofs, invoices
 } from "@/drizzle/schema";
-import { eq, and } from "drizzle-orm";
+import { eq, and, inArray } from "drizzle-orm";
 import { endUserConsentRepository } from "@/infra/repositories/end-user-consent.repository";
 import { errorResponse, ErrorCode } from "@/infra/http/error-response";
 import { makeRequestId } from "@/infra/http/request-trace";
@@ -38,6 +39,11 @@ export async function DELETE(
             return errorResponse(ErrorCode.VALIDATION_ERROR, 400, requestId, "Missing phoneHash or organizationId in payload.");
         }
 
+        const keys = phoneHash ? await privacyKeys(tenantId, phoneHash) : [];
+        if (phoneHash && !keys.length) {
+            return NextResponse.json({ error: 'Identity requires review' }, { status: 409 });
+        }
+
         const db = await getDb();
 
         let deletedMessages = 0;
@@ -46,23 +52,24 @@ export async function DELETE(
         await db.transaction(async (tx) => {
             if (phoneHash) {
                 // Revoke Consent (creates an audit log + removes consent tracking)
-                const ip = request.headers.get("x-forwarded-for") || "unknown";
-                await endUserConsentRepository.revokeConsent(tenantId, phoneHash, source, ip);
+                await endUserConsentRepository.revokeIdentities(tenantId, keys, source, tx);
 
                 // Wipe Conversations
                 const [msgResult] = await tx
                     .delete(messages)
-                    .where(and(eq(messages.tenantId, tenantId), eq(messages.phoneHash, phoneHash)));
+                    .where(and(eq(messages.tenantId, tenantId), inArray(messages.phoneHash, keys)));
                 deletedMessages = msgResult.affectedRows || 0;
 
                 // Wipe Funnel Events
                 const [funnelResult] = await tx
                     .delete(freightFunnelEvents)
-                    .where(and(eq(freightFunnelEvents.tenantId, tenantId), eq(freightFunnelEvents.phoneHash, phoneHash)));
+                    .where(and(eq(freightFunnelEvents.tenantId, tenantId), inArray(freightFunnelEvents.phoneHash, keys)));
                 deletedFunnel = funnelResult.affectedRows || 0;
 
                 // Purge Vector Embeddings
-                await vectorPurgeService.deleteEmbeddingsByUser(tenantId, phoneHash);
+                for (const key of keys) {
+                    await vectorPurgeService.deleteEmbeddingsByUser(tenantId, key);
+                }
             }
 
             if (organizationId) {
@@ -88,7 +95,6 @@ export async function DELETE(
         structuredLogger.info("lgpd_user_purged", {
             requestId,
             tenantId,
-            phoneHash: phoneHash || 'none',
             organizationId: organizationId || 'none',
             deletedMessages,
             deletedFunnel,

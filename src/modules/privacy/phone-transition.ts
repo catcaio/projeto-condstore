@@ -21,16 +21,26 @@ export function planTransition(tenantId: string, rows: IdentityRow[]) {
     const conflicts = new Set<string>();
     const report = { current: 0, pending: 0, conflicts: 0, unrecoverable: 0, revoked: 0 };
     for (const row of local) {
-        if (!row.phoneEncrypted) continue;
+        if (!row.phoneEncrypted) {
+            if (row.scope !== 'consent' && row.phoneHash) conflicts.add(row.phoneHash);
+            continue;
+        }
         let phone: string;
         try { phone = decryptString(row.phoneEncrypted); }
-        catch { continue; }
+        catch {
+            if (row.phoneHash) conflicts.add(row.phoneHash);
+            continue;
+        }
         let keys;
         try { keys = phoneKeys(phone, tenantId); }
         catch (error) {
-            if (error instanceof Error && error.message === 'INVALID_PHONE_FORMAT') continue;
+            if (error instanceof Error && error.message === 'INVALID_PHONE_FORMAT') {
+                if (row.phoneHash) conflicts.add(row.phoneHash);
+                continue;
+            }
             throw error;
         }
+        if (!row.phoneHash) conflicts.add(keys.hash);
         for (const hash of [...keys.contact, ...keys.message]) {
             const targets = aliases.get(hash) ?? new Set<string>();
             targets.add(keys.hash);

@@ -1,9 +1,10 @@
+import { privacyKeys } from '@/modules/privacy/phone-snapshot';
 import { NextRequest, NextResponse } from "next/server";
 import { getDb } from "@/infra/db";
 import {
     messages, freightFunnelEvents, endUserConsents, userConsentsLog
 } from "@/drizzle/schema";
-import { eq, and } from "drizzle-orm";
+import { eq, and, inArray } from "drizzle-orm";
 import { errorResponse, ErrorCode } from "@/infra/http/error-response";
 import { makeRequestId } from "@/infra/http/request-trace";
 import { structuredLogger } from "@/infra/log/logger";
@@ -34,17 +35,21 @@ export async function POST(
             return errorResponse(ErrorCode.VALIDATION_ERROR, 400, requestId, "Missing phoneHash in payload.");
         }
 
+        const keys = phoneHash ? await privacyKeys(tenantId, phoneHash) : [];
+        if (phoneHash && !keys.length) {
+            return NextResponse.json({ error: 'Identity requires review' }, { status: 409 });
+        }
+
         const db = await getDb();
 
-        const userMessages = await db.select().from(messages).where(and(eq(messages.tenantId, tenantId), eq(messages.phoneHash, phoneHash)));
-        const userFunnel = await db.select().from(freightFunnelEvents).where(and(eq(freightFunnelEvents.tenantId, tenantId), eq(freightFunnelEvents.phoneHash, phoneHash)));
-        const consent = await db.select().from(endUserConsents).where(and(eq(endUserConsents.tenantId, tenantId), eq(endUserConsents.phoneHash, phoneHash))).limit(1);
-        const consentLogs = await db.select().from(userConsentsLog).where(and(eq(userConsentsLog.tenantId, tenantId), eq(userConsentsLog.phoneHash, phoneHash)));
+        const userMessages = await db.select().from(messages).where(and(eq(messages.tenantId, tenantId), inArray(messages.phoneHash, keys)));
+        const userFunnel = await db.select().from(freightFunnelEvents).where(and(eq(freightFunnelEvents.tenantId, tenantId), inArray(freightFunnelEvents.phoneHash, keys)));
+        const consent = await db.select().from(endUserConsents).where(and(eq(endUserConsents.tenantId, tenantId), inArray(endUserConsents.phoneHash, keys)));
+        const consentLogs = await db.select().from(userConsentsLog).where(and(eq(userConsentsLog.tenantId, tenantId), inArray(userConsentsLog.phoneHash, keys)));
 
         structuredLogger.info("lgpd_user_exported", {
             requestId,
             tenantId,
-            phoneHash,
             messagesCount: userMessages.length,
             funnelCount: userFunnel.length
         });
@@ -52,7 +57,7 @@ export async function POST(
         return NextResponse.json({
             status: "ok",
             data: {
-                consent: consent[0] || null,
+                consent: consent.find(row => !row.consentGiven) ?? consent.find(row => row.phoneHash === keys[0]) ?? null,
                 consentHistory: consentLogs,
                 messages: userMessages.map(m => ({
                     id: m.messageSid,

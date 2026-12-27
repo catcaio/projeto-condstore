@@ -121,9 +121,7 @@ export const whatsappInboundOrchestrator = {
             const messageTextLower = messageText.toLowerCase().trim();
             const isAccepting = ['sim', 'aceito', 'concordo', 'ok', 'sim, eu aceito', 'yes'].includes(messageTextLower);
 
-            if (isAccepting) {
-                await endUserConsentRepository.recordOptIn(tenantId, fromHash, 'whatsapp_frank');
-            } else {
+            if (!isAccepting) {
                 await endUserConsentRepository.incrementBlockedAttempts(tenantId, fromHash);
                 await messageRepository.saveInboundMessage({
                     messageSid, tenantId, fromPhone: fromE164, toPhone,
@@ -145,6 +143,10 @@ export const whatsappInboundOrchestrator = {
         structuredLogger.info('whatsapp_orchestrator_step', { step: 'iniciando_resolucao_customer', tenantId, messageSid, requestId, fromHash });
         const contactName = payload.profileName || 'Novo Lead WhatsApp';
         const identity = await customerResolutionService.resolveOrCreateCustomer(tenantId, fromE164, contactName);
+        // Resolve shared or incomplete contacts before persisting a grant.
+        if (!hasConsent) {
+            await endUserConsentRepository.recordOptIn(tenantId, fromHash, 'whatsapp_frank');
+        }
         structuredLogger.info('whatsapp_orchestrator_step', { step: 'customer_resolvido', tenantId, messageSid, requestId, customerId: identity.customerId });
 
         if (identity.isNew) {

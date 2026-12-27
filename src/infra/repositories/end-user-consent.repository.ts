@@ -3,6 +3,8 @@ import { getDb } from '../db';
 import { endUserConsents, userConsentsLog } from '../../drizzle/schema';
 import { randomUUID } from 'crypto';
 
+type Transaction = Parameters<Parameters<Awaited<ReturnType<typeof getDb>>['transaction']>[0]>[0];
+
 export const endUserConsentRepository = {
     async getConsent(tenantId: string, phoneHash: string, aliases: string[] = []) {
         const db = await getDb();
@@ -56,24 +58,24 @@ export const endUserConsentRepository = {
     },
 
     async revokeConsent(tenantId: string, phoneHash: string, source: string, ipHash?: string) {
-        const db = await getDb();
+        return this.revokeIdentities(tenantId, [phoneHash], source, undefined, ipHash);
+    },
+
+    async revokeIdentities(tenantId: string, keys: string[], source: string, transaction?: Transaction, ipHash?: string) {
         const now = new Date();
-
-        await db.transaction(async (tx) => {
-            await tx.insert(endUserConsents).values({
-                tenantId, phoneHash, consentGiven: false, updatedAt: now, consentSource: source,
-            }).onDuplicateKeyUpdate({ set: { consentGiven: false, updatedAt: now, consentSource: source } });
-
-            await tx.insert(userConsentsLog).values({
-                id: randomUUID(),
-                tenantId,
-                phoneHash,
-                consentGiven: false,
-                timestamp: now,
-                ipHash: ipHash || null,
-                source,
-            });
-        });
+        const revoke = async (tx: Transaction) => {
+            for (const phoneHash of [...new Set(keys)].sort()) {
+                await tx.insert(endUserConsents).values({
+                    tenantId, phoneHash, consentGiven: false, updatedAt: now, consentSource: source,
+                }).onDuplicateKeyUpdate({ set: { consentGiven: false, updatedAt: now, consentSource: source } });
+                await tx.insert(userConsentsLog).values({
+                    id: randomUUID(), tenantId, phoneHash, consentGiven: false,
+                    timestamp: now, ipHash: ipHash || null, source,
+                });
+            }
+        };
+        if (transaction) return revoke(transaction);
+        return (await getDb()).transaction(revoke);
     },
 
     async incrementBlockedAttempts(tenantId: string, phoneHash: string) {

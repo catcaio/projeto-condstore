@@ -1,3 +1,4 @@
+import { privacyKeys } from '@/modules/privacy/phone-snapshot';
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAdmin } from '@/infra/auth/guards';
 import { makeRequestId } from '@/infra/http/request-trace';
@@ -6,7 +7,7 @@ import { ErrorCode, errorResponse } from '@/infra/http/error-response';
 import { endUserConsentRepository } from '@/infra/repositories/end-user-consent.repository';
 import { getDb } from '@/infra/db';
 import { messages, customerAccounts } from '@/drizzle/schema';
-import { eq, and } from 'drizzle-orm';
+import { eq, and, inArray } from 'drizzle-orm';
 
 export async function POST(req: NextRequest, { params }: { params: Promise<{ tenantId: string, action: string }> }) {
     const requestId = makeRequestId(req);
@@ -28,10 +29,15 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ ten
             return NextResponse.json({ error: 'Phone hash or organizationId is required' }, { status: 400 });
         }
 
+        const keys = phoneHash ? await privacyKeys(tenantId, phoneHash) : [];
+        if (phoneHash && !keys.length) {
+            return NextResponse.json({ error: 'Identity requires review' }, { status: 409 });
+        }
+
         switch (action) {
             case 'revoke':
                 if (phoneHash) {
-                    await endUserConsentRepository.revokeConsent(tenantId, phoneHash, 'admin_api', 'Admin forced revocation');
+                    await endUserConsentRepository.revokeIdentities(tenantId, keys, 'admin_api');
                 }
 
                 if (organizationId) {
@@ -48,10 +54,10 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ ten
 
                 if (phoneHash) {
                     // 1. Revoke first to block future ingestion
-                    await endUserConsentRepository.revokeConsent(tenantId, phoneHash, 'admin_api', 'Admin hard purge');
+                    await endUserConsentRepository.revokeIdentities(tenantId, keys, 'admin_api');
 
                     // 2. Erase from SQL / Conversational History
-                    await db.delete(messages).where(and(eq(messages.tenantId, tenantId), eq(messages.phoneHash, phoneHash)));
+                    await db.delete(messages).where(and(eq(messages.tenantId, tenantId), inArray(messages.phoneHash, keys)));
                 }
 
                 if (organizationId) {
@@ -68,7 +74,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ ten
                 }
 
                 // For exporting, we'll pull the consent record as a baseline, and returning as a downloadable structure
-                const consent = await endUserConsentRepository.getConsent(tenantId, phoneHash);
+                const consent = await endUserConsentRepository.getConsent(tenantId, keys[0], keys);
                 if (!consent) {
                     return NextResponse.json({ error: 'Identity not found' }, { status: 404 });
                 }

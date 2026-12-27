@@ -134,6 +134,16 @@ describe('WhatsApp Inbound Orchestrator', () => {
         (resolveConversationMode as any).mockReturnValue({ mode: 'ASSISTED', reason: 'test_default' });
     });
 
+    it('does not register consent when a shared number is unresolved', async () => {
+        const { customerResolutionService } = await import('@/modules/customers/customer-resolution.service');
+        vi.mocked(endUserConsentRepository.getConsent).mockResolvedValueOnce(null);
+        vi.mocked(customerResolutionService.resolveOrCreateCustomer).mockRejectedValueOnce(new Error('AMBIGUOUS_CONTACT'));
+        await expect(whatsappInboundOrchestrator.process({ ...defaultPayload, rawBodyText: 'sim' }))
+            .rejects.toThrow('AMBIGUOUS_CONTACT');
+        expect(endUserConsentRepository.recordOptIn).not.toHaveBeenCalled();
+        expect(conversationService.findOrCreateConversationByPhone).not.toHaveBeenCalled();
+    });
+
     it('Should block duplicate webhooks (Idempotent)', async () => {
         (inboundMessageDedupRepository.tryAcquire as any).mockResolvedValue(false);
         const policy = await whatsappInboundOrchestrator.process(defaultPayload);
