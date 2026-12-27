@@ -1,6 +1,7 @@
 import { and, eq, inArray } from 'drizzle-orm';
 import { customerContacts, customers, tenants } from '@/drizzle/schema';
 import { getDb } from '@/infra/db';
+import { decryptString } from '@/infra/pii/crypto';
 import { phoneKeys } from '@/infra/pii/phone';
 import { normalizePhone } from '@/infra/pii/e164';
 import type { IdentityResolutionResult } from './identity-resolver.types';
@@ -35,6 +36,7 @@ export async function resolveCustomerByPhone(
     const db = tx ?? await getDb();
     const matches = await db.select({
         contactId: customerContacts.id,
+        phoneEncrypted: customerContacts.phoneEncrypted,
         customerId: customerContacts.customerId,
         organizationId: customerContacts.organizationId,
     }).from(customerContacts).where(and(
@@ -44,14 +46,27 @@ export async function resolveCustomerByPhone(
     if (!matches.length) return null;
     if (matches.length !== 1) throw new Error('AMBIGUOUS_CONTACT');
     const match = matches[0];
+    const customer = await verifyContactCustomer(db, tenantId, keys.e164, match);
+    return {
+        contactId: match.contactId, customerId: match.customerId,
+        organizationId: customer.organizationId, confidenceScore: 1,
+    };
+}
+
+export async function verifyContactCustomer(
+    db: Database | Transaction, tenantId: string, e164: string,
+    match: Pick<typeof customerContacts.$inferSelect, 'customerId' | 'organizationId' | 'phoneEncrypted'>,
+) {
     if (!match.customerId) throw new Error('INCOMPLETE_CONTACT');
-    let organizationId = match.organizationId;
-    if (!organizationId) {
-        const [customer] = await db.select({ organizationId: customers.organizationId })
-            .from(customers).where(and(eq(customers.tenantId, tenantId), eq(customers.id, match.customerId))).limit(1);
-        organizationId = customer?.organizationId ?? null;
+    if (!match.phoneEncrypted || normalizePhone(decryptString(match.phoneEncrypted)) !== e164) {
+        throw new Error('PHONE_IDENTITY_MISMATCH');
     }
-    return { ...match, organizationId, confidenceScore: 1 };
+    const [customer] = await db.select()
+        .from(customers).where(and(eq(customers.tenantId, tenantId), eq(customers.id, match.customerId))).limit(1);
+    if (!customer?.organizationId || (match.organizationId && match.organizationId !== customer.organizationId)) {
+        throw new Error('CONTACT_ORGANIZATION_MISMATCH');
+    }
+    return customer;
 }
 
 export const identityResolverService = {

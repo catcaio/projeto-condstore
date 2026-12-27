@@ -62,13 +62,18 @@ export const conversationRepository = {
                     )
                 )
                 .orderBy(desc(conversations.lastMessageAt))
-                .limit(2);
+                .limit(2).for('update');
             const [existing] = active;
-            if (active.length > 1 || (existing?.customerId && identity?.customerId && existing.customerId !== identity.customerId)) {
+            if (active.length > 1 ||
+                (existing?.customerId && identity?.customerId && existing.customerId !== identity.customerId) ||
+                (existing?.organizationId && identity?.customerId && existing.organizationId !== identity.organizationId)) {
                 throw new Error('AMBIGUOUS_CONVERSATION');
             }
 
             if (existing) {
+                if (phoneKeys(decryptString(existing.phoneEncrypted), tenantId).hash !== keys.hash) {
+                    throw new Error('PHONE_IDENTITY_MISMATCH');
+                }
                 if (!existing.customerId && identity?.customerId) {
                     await db.update(conversations)
                         .set({

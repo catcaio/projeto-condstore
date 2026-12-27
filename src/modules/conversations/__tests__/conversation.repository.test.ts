@@ -68,6 +68,28 @@ describe('conversationRepository.findOrCreateConversationByPhone', () => {
         vi.clearAllMocks();
     });
 
+    it.each([
+        ['other', '1130000000', 'AMBIGUOUS_CONVERSATION'],
+        ['org', '1130000001', 'PHONE_IDENTITY_MISMATCH'],
+    ])('rejects a conflicting organization or ciphertext %#', async (organizationId, phone, reason) => {
+        const keys = phoneKeys('1130000000', 'tenant-1');
+        const existing = { id: 'conv', phoneHash: keys.hash, organizationId, phoneEncrypted: encryptString(phone) };
+        const update = vi.fn(() => ({ set: () => ({ where: () => [{ affectedRows: 1 }] }) }));
+        const db = {
+            transaction: async (work: (tx: unknown) => Promise<unknown>) => work(db),
+            select: () => ({ from: () => ({ where: () => ({
+                for: () => [{ id: 'tenant-1' }],
+                limit: () => [existing],
+                orderBy: () => ({ limit: () => Object.assign([existing], { for: () => [existing] }) }),
+            }) }) }),
+            update,
+        };
+        vi.mocked(dbInfra.getDb).mockResolvedValue(db as never);
+        await expect(conversationRepository.findOrCreateConversationByPhone('tenant-1', keys.hash,
+            encryptString(keys.e164), { customerId: 'cust', organizationId: 'org' })).rejects.toThrow(reason);
+        expect(update).not.toHaveBeenCalled();
+    });
+
     it.each(['sent', 'delivered'])('reuses an existing conversation in %s status for the same phone', async (status) => {
         const keys = phoneKeys('1130000000', 'tenant-1');
         const existingConversation = {
@@ -78,7 +100,7 @@ describe('conversationRepository.findOrCreateConversationByPhone', () => {
             status,
         };
 
-        const limitMock = vi.fn().mockResolvedValueOnce([existingConversation]);
+        const limitMock = vi.fn().mockReturnValueOnce({ for: async () => [existingConversation] });
         const orderByMock = vi.fn().mockReturnValue({ limit: limitMock });
         const whereMock = vi.fn().mockReturnValue({ orderBy: orderByMock, for: async () => [{ id: "tenant-1" }] });
         const fromMock = vi.fn().mockReturnValue({ where: whereMock });
