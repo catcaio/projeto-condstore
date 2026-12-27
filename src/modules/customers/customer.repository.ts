@@ -42,7 +42,10 @@ export async function getCustomerWithContext(tenantId: string, customerId: strin
             organization: organizations,
         })
         .from(customers)
-        .innerJoin(organizations, eq(customers.organizationId, organizations.id))
+        .innerJoin(organizations, and(
+            eq(customers.organizationId, organizations.id),
+            eq(organizations.tenantId, tenantId),
+        ))
         .where(
             and(
                 eq(customers.tenantId, tenantId),
@@ -105,17 +108,24 @@ export async function findCustomerReferenceByPhone(tenantId: string, phone: stri
     const candidates = await db
         .select({
             customerId: customerContacts.customerId,
-            organizationId: customers.organizationId,
+            contactOrg: customerContacts.organizationId,
+            organizationId: organizations.id,
             phoneEncrypted: customerContacts.phoneEncrypted,
         })
         .from(customerContacts)
-        .innerJoin(
+        // Keep orphaned matches in the candidate count. Dropping one can hide a shared number.
+        .leftJoin(
             customers,
             and(
                 eq(customerContacts.customerId, customers.id),
                 eq(customers.tenantId, tenantId),
             ),
         )
+        .leftJoin(organizations, and(
+            eq(organizations.id, customers.organizationId),
+            eq(organizations.tenantId, tenantId),
+            ne(organizations.status, 'merged'),
+        ))
         .where(
             and(
                 eq(customerContacts.tenantId, tenantId),
@@ -126,7 +136,8 @@ export async function findCustomerReferenceByPhone(tenantId: string, phone: stri
         .limit(2);
 
     if (candidates.length !== 1) return null;
-    const { customerId, organizationId, phoneEncrypted } = candidates[0];
+    const { customerId, contactOrg, organizationId, phoneEncrypted } = candidates[0];
+    if (!organizationId || (contactOrg !== null && contactOrg !== organizationId)) return null;
     if (normalizePhone(safeDecrypt(phoneEncrypted)) !== normalizedPhone) return null;
     return { customerId, organizationId };
 }
