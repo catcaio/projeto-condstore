@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { frankObserverService } from '../frank-observer.service';
 import { frankDiagnosisPipelineService } from '../frank-diagnosis-pipeline.service';
 import { frankExecutionStateService } from '../frank-execution-state.service';
@@ -6,10 +6,28 @@ import { frankExecutionStateService } from '../frank-execution-state.service';
 describe('Frank Diagnosis & Issue Pipeline with Human Gate', () => {
     const tenantId = 'tenant_diag_test';
 
+    // Exercise the two-source rule locally, even when GitHub is unavailable.
+    beforeEach(() => {
+        vi.stubEnv('GITHUB_TOKEN', '');
+        vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline fixture')));
+    });
+
+    afterEach(() => {
+        vi.unstubAllGlobals();
+        vi.unstubAllEnvs();
+    });
+
+    it('keeps a single observation at EVIDENCE without corroboration', () => {
+        expect(frankDiagnosisPipelineService.classifyInvestigation([
+            { source: 'event_bus', detail: {}, timestamp: new Date(0) },
+        ])).toBe('EVIDENCE');
+    });
+
     it('should diagnose anomaly, prepare technical issue with evidence chain and enforce Human Gate', async () => {
         // 1. Capture Signal via Observer
         const signal = {
             tenantId,
+            traceId: 'synthetic-trace',
             signalType: 'webhook_delivery_failure',
             domain: 'atendimento',
             severity: 'CRITICAL' as const,
@@ -48,6 +66,7 @@ describe('Frank Diagnosis & Issue Pipeline with Human Gate', () => {
     it('should distinguish HYPOTHESIS from CONFIRMED_CAUSE based on empirical proof', async () => {
         const signal = {
             tenantId,
+            traceId: 'synthetic-trace',
             signalType: 'database_deadlock',
             domain: 'OPERATIONS',
             severity: 'HIGH' as const,

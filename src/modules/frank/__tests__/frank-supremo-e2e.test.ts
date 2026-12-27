@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { frankObserverService } from '../frank-observer.service';
 import { frankDiagnosisPipelineService } from '../frank-diagnosis-pipeline.service';
 import { frankFactorySupervisionService } from '../frank-factory-supervision.service';
@@ -8,10 +8,22 @@ import { frankPostDeployService } from '../frank-post-deploy.service';
 describe('Frank Supremo - End-to-End Operational Lifecycle', () => {
     const tenantId = 'tenant_e2e_supremo';
 
+    // Exercise the two-source rule locally, even when GitHub is unavailable.
+    beforeEach(() => {
+        vi.stubEnv('GITHUB_TOKEN', '');
+        vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline fixture')));
+    });
+
+    afterEach(() => {
+        vi.unstubAllGlobals();
+        vi.unstubAllEnvs();
+    });
+
     it('should complete the full operational loop: DETECT → DIAGNOSE → HUMAN GATE → FACTORY SUPERVISION → POST-DEPLOY VERIFICATION', async () => {
         // 1. DETECT (Observer captures critical signal)
         const signal = {
             tenantId,
+            traceId: 'synthetic-trace',
             signalType: 'quote_to_order_conversion_drop',
             domain: 'frete',
             severity: 'CRITICAL' as const,
