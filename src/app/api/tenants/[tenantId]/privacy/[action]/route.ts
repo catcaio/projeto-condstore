@@ -25,6 +25,9 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ ten
         const body = await req.json();
         const { phoneHash, organizationId } = body;
 
+        if (action === 'purge' && Object.keys(body).some(key => !['phoneHash', 'organizationId'].includes(key))) {
+            return NextResponse.json({ error: 'Unsupported cleanup scope' }, { status: 400 });
+        }
         if (!phoneHash && !organizationId) {
             return NextResponse.json({ error: 'Phone hash or organizationId is required' }, { status: 400 });
         }
@@ -44,7 +47,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ ten
                     await db.update(customerAccounts).set({ status: 'revoked' })
                         .where(and(eq(customerAccounts.tenantId, tenantId), eq(customerAccounts.organizationId, organizationId)));
                 }
-                return NextResponse.json({ success: true, message: action === 'purge' && phoneHash ?
+                return NextResponse.json({ success: true, completeErasure: false, message: action === 'purge' && phoneHash ?
                     'Consent revoked and message records removed. Transcript, consent history, funnel and vectors retained.' :
                     'Consent/Access revoked' });
             }

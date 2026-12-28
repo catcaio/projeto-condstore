@@ -149,7 +149,7 @@ export async function deletePointsByFilter(
   filter: QdrantSearchFilter,
 ): Promise<{ status: number; body?: unknown }> {
   const response = await qdrantRequest(
-    `/collections/${encodeURIComponent(collection)}/points/delete`,
+    `/collections/${encodeURIComponent(collection)}/points/delete?wait=true`,
     {
       method: 'POST',
       body: {

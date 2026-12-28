@@ -53,7 +53,7 @@ export async function readPhoneSnapshot(tenantId: string, transaction?: PrivacyT
 
 // Resolve only stored keys, never a caller-supplied list of aliases. Require a unique
 // contact, recoverable source and consistent decisions before expanding the scope.
-export async function privacyKeys(tenantId: string, requested: string, transaction: PrivacyTx, retryVectors = false): Promise<string[]> {
+export async function privacyKeys(tenantId: string, requested: string, transaction: PrivacyTx): Promise<string[]> {
     if (typeof requested !== 'string' || !/^(?:v1:[a-f0-9]{60}|[a-f0-9]{64})$/.test(requested)) return [];
     const snapshot = await readPhoneSnapshot(tenantId, transaction);
     const { verified } = planTransition(tenantId, snapshot);
@@ -61,7 +61,5 @@ export async function privacyKeys(tenantId: string, requested: string, transacti
         key === requested || group.some(row => row.phoneHash === requested));
     if (matches.length !== 1) return [];
     const [key, group] = matches[0];
-    if (retryVectors && (!group.some(row => row.scope === 'consent' && row.phoneHash === key &&
-        row.consentGiven === false) || group.some(row => row.scope === 'consent' && row.consentGiven))) return [];
     return [...new Set([key, ...group.flatMap(row => row.phoneHash ? [row.phoneHash] : [])])];
 }

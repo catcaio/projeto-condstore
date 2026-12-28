@@ -7,7 +7,7 @@ import { DELETE } from '@/app/api/tenants/[tenantId]/privacy/purge-user/route';
 import { getDb } from '@/infra/db';
 import { encryptString } from '@/infra/pii/crypto';
 import { phoneKeys } from '@/infra/pii/phone';
-import { customerContacts, messages, freightFunnelEvents, endUserConsents } from '@/drizzle/schema';
+import { customerContacts, messages, freightFunnelEvents, endUserConsents, queueJobs, frankEvents } from '@/drizzle/schema';
 import { vectorPurgeService } from '@/modules/privacy/vector-purge.service';
 
 vi.mock('@/infra/db', () => ({ getDb: vi.fn() }));
@@ -15,13 +15,14 @@ vi.mock('@/infra/auth/tenant-route-guard', () => ({
     requireAdminSession: async () => ({ ok: true, tenantId: 'a' }),
 }));
 vi.mock('@/modules/privacy/vector-purge.service', () => ({
-    vectorPurgeService: { deleteEmbeddingsByUser: vi.fn().mockResolvedValue(true) },
+    vectorPurgeService: { deleteEvents: vi.fn().mockResolvedValue(undefined) },
 }));
 
 const keys = phoneKeys('1130000000', 'a');
 const ctx = { params: Promise.resolve({ tenantId: 'a' }) };
+const headers = { 'Idempotency-Key': '00000000-0000-4000-8000-000000000001' };
 const request = () => new NextRequest('http://localhost/', {
-    method: 'POST', body: JSON.stringify({ phoneHash: keys.conversation[1] }),
+    method: 'POST', headers, body: JSON.stringify({ phoneHash: keys.conversation[1] }),
 });
 const deleted = vi.fn();
 const inserted = vi.fn();
@@ -50,13 +51,20 @@ beforeEach(() => {
             if (fail) throw new Error('simulated lookup failure');
             const hashes = params(condition);
             const rows = tables.get(table) ?? [];
+            if (table === queueJobs) return rows;
+            if (table === frankEvents) {
+                expect(hashes).toEqual(expect.arrayContaining([keys.hash, keys.conversation[1]]));
+                return [{ id: 'event' }];
+            }
             if (duplicate && table === customerContacts) return [...rows, ...rows];
             return rows.filter(r => !hashes.length || hashes.includes(r.phoneHash));
         } }) }),
         insert: (table: unknown) => ({ values: (row: unknown) => {
             inserted(table, row);
+            if (table === queueJobs) tables.set(table, [row as Record<string, unknown>]);
             return { onDuplicateKeyUpdate: vi.fn() };
         } }),
+        update: () => ({ set: () => ({ where: vi.fn() }) }),
         delete: (table: unknown) => ({ where: (condition: SQL) => {
             const hashes = params(condition);
             deleted(table, hashes);
@@ -79,8 +87,8 @@ it('exports only verified tenant aliases and revokes all versions before simulat
         expect(inserted).toHaveBeenCalledWith(endUserConsents, expect.objectContaining({
             tenantId: 'a', phoneHash: hash, consentGiven: false,
         }));
-        expect(vectorPurgeService.deleteEmbeddingsByUser).toHaveBeenCalledWith('a', hash);
     }
+    expect(vectorPurgeService.deleteEvents).toHaveBeenCalledWith('a', ['event']);
 });
 
 it('blocks export and deletion for shared contacts and failed queries', async () => {
@@ -90,17 +98,17 @@ it('blocks export and deletion for shared contacts and failed queries', async ()
     fail = true;
     expect((await DELETE(request(), ctx)).status).toBe(500);
     expect(deleted).not.toHaveBeenCalled();
-    expect(vectorPurgeService.deleteEmbeddingsByUser).not.toHaveBeenCalled();
+    expect(vectorPurgeService.deleteEvents).not.toHaveBeenCalled();
 });
 
 it('reports pending vectors and permits a retry', async () => {
-    vi.mocked(vectorPurgeService.deleteEmbeddingsByUser).mockResolvedValueOnce(false);
+    vi.mocked(vectorPurgeService.deleteEvents).mockRejectedValueOnce(Error('fixture'));
     const response = await DELETE(request(), ctx);
     expect(response.status).toBe(503);
     expect(await response.json()).toMatchObject({ status: 'vector_cleanup_pending' });
     const calls = deleted.mock.calls.length;
     const retry = new NextRequest('http://localhost/', {
-        method: 'DELETE', body: JSON.stringify({ phoneHash: keys.hash, retryVectors: true }),
+        method: 'DELETE', headers, body: JSON.stringify({ phoneHash: keys.conversation[1], retryVectors: true }),
     });
     expect((await DELETE(retry, ctx)).status).toBe(200);
     expect(deleted).toHaveBeenCalledTimes(calls);
@@ -112,4 +120,13 @@ it('rejects mixed organization and phone requests before changing either scope',
     });
     expect((await DELETE(mixed, ctx)).status).toBe(400);
     expect(deleted).not.toHaveBeenCalled();
+});
+
+it('refuses unspecific full erasure before SQL or vector work', async () => {
+    const full = new NextRequest('http://localhost/', {
+        method: 'DELETE', headers, body: JSON.stringify({ phoneHash: keys.hash, scope: 'full' }),
+    });
+    expect((await DELETE(full, ctx)).status).toBe(400);
+    expect(getDb).not.toHaveBeenCalled();
+    expect(vectorPurgeService.deleteEvents).not.toHaveBeenCalled();
 });

@@ -3,7 +3,7 @@ import { vectorPurgeService } from '../src/modules/privacy/vector-purge.service'
 import { retrieveContextMulti } from '../src/core/ai/retrieval/retrieve-context';
 import { endUserConsentRepository } from '../src/infra/repositories/end-user-consent.repository';
 import { deletePointsByFilter } from '../src/infra/vector/qdrant.client';
-import { getDb } from '../src/infra/db';
+import { cleanupScope, stageCleanup } from '../src/modules/privacy/vector-cleanup';
 
 vi.mock('../src/infra/db', () => ({
     getDb: vi.fn(),
@@ -47,9 +47,11 @@ describe('LGPD Consent Integrity - Vector Purge & Retrieval Block', () => {
                 from: vi.fn().mockReturnThis(),
                 where: vi.fn().mockResolvedValue([{ id: 'event-1' }, { id: 'event-2' }])
             };
-            (getDb as any).mockResolvedValue(mockDb);
+            const tx = { ...mockDb, insert: () => ({ values: vi.fn() }) };
+            const batch = await stageCleanup(tx as never, cleanupScope(tenantId, 'fixture', phoneHash), [phoneHash], 0, 0);
+            vi.mocked(deletePointsByFilter).mockResolvedValue({ status: 200, body: { result: { status: 'completed' } } });
 
-            await vectorPurgeService.deleteEmbeddingsByUser(tenantId, phoneHash);
+            await vectorPurgeService.deleteEvents(tenantId, batch.ids);
 
             expect(mockDb.where).toHaveBeenCalled();
             expect(deletePointsByFilter).toHaveBeenCalledTimes(1);
@@ -67,9 +69,11 @@ describe('LGPD Consent Integrity - Vector Purge & Retrieval Block', () => {
                 from: vi.fn().mockReturnThis(),
                 where: vi.fn().mockResolvedValue([])
             };
-            (getDb as any).mockResolvedValue(mockDb);
+            const tx = { ...mockDb, insert: () => ({ values: vi.fn() }) };
+            const batch = await stageCleanup(tx as never, cleanupScope(tenantId, 'fixture', phoneHash), [phoneHash], 0, 0);
+            vi.mocked(deletePointsByFilter).mockResolvedValue({ status: 200, body: { result: { status: 'completed' } } });
 
-            await vectorPurgeService.deleteEmbeddingsByUser(tenantId, phoneHash);
+            await vectorPurgeService.deleteEvents(tenantId, batch.ids);
 
             expect(mockDb.where).toHaveBeenCalled();
             expect(deletePointsByFilter).not.toHaveBeenCalled();

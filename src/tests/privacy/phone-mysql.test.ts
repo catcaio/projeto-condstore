@@ -15,11 +15,11 @@ import { randomUUID } from 'node:crypto';
 vi.mock('@/infra/db', () => ({ getDb: async () => db }));
 vi.mock('@/infra/auth/tenant-route-guard', () => ({
     requireSessionTenantMatch: async () => ({ ok: true, sessionUser: {role:'admin'} }),
-    requireAdminSession: async () => ({ ok: true, tenantId: tenant }),
+    requireAdminSession: async () => ({ ok: true, tenantId: sessionTenant }),
 }));
 const vector = vi.fn().mockResolvedValue(true);
-vi.mock('@/modules/privacy/vector-purge.service', () => ({
-    vectorPurgeService: { deleteEmbeddingsByUser: (...args: unknown[]) => vector(...args) },
+vi.mock('@/infra/vector/qdrant.client', () => ({
+    getQdrantCollectionName: () => 'fixture', deletePointsByFilter: (...args: unknown[]) => vector(...args),
 }));
 // Only the disposable loopback server provisioned alongside the CAS tests.
 const target = process.env.TEST_DATABASE_URL ? new URL(process.env.TEST_DATABASE_URL) : null;
@@ -29,10 +29,11 @@ const pool = mysql.createPool({ host: '127.0.0.1', port: Number(target?.port),
     user: target?.username, password: target?.password, database: 'privacy_test' });
 const db = drizzle(pool);
 const tenant = randomUUID();
+let sessionTenant = tenant;
 const keys = phoneKeys('1130000000',tenant);
 const cipher = encryptString(keys.e164);
 const ctx = { params: Promise.resolve({ tenantId: tenant }) };
-const request = () => new NextRequest('http://localhost/', { method:'POST', body:JSON.stringify({phoneHash: keys.hash}) });
+const request = () => new NextRequest('http://localhost/', { method:'POST', headers: {'Idempotency-Key': randomUUID()}, body:JSON.stringify({phoneHash: keys.hash}) });
 const query = async (sql:string, args: string[] = []) => (await pool.query<mysql.RowDataPacket[]>(sql,args))[0];
 const add = () => query("insert into customer_contacts(id,tenant_id,customer_id,name,phone_hash,phone_encrypted) values(uuid(),?,?,'fixture',?,?)",[tenant,tenant,keys.hash,cipher]);
 afterAll(()=>pool.end());
@@ -145,4 +146,82 @@ it.runIf(!!target)('rechecks a revocation committed while inbound is in flight b
     }, true);
     expect.soft(await query('select 1 from messages where tenant_id=?',[t])).toHaveLength(1);
     expect(await query('select 1 from conversation_messages where tenant_id=?',[t])).toHaveLength(1);
+});
+
+it.runIf(!!target)('freezes the vector set at SQL commit and resumes after failure without repeating erasure', async () => {
+    const t = randomUUID();
+    const key = phoneKeys('1130000000', t).hash;
+    const operation = randomUUID();
+    sessionTenant = t;
+    const local = { params: Promise.resolve({ tenantId: t }) };
+    const call = (retryVectors = false, id = operation) => DELETE(new NextRequest('http://localhost/', {
+        method: 'DELETE', headers: { 'Idempotency-Key': id }, body: JSON.stringify({ phoneHash:key, retryVectors }),
+    }), local);
+    await query("insert into customer_contacts(id,tenant_id,customer_id,name,phone_hash,phone_encrypted) values(uuid(),?,?,'fixture',?,?)",[t,t,key,cipher]);
+    const event = (id: string) => query("insert into frank_events(id,tenant_id,session_id,kind,payload_json,provider,model,latency_ms) values(?,?,?,'fixture','{}','fixture','fixture',1)",[id,t,key]);
+    const before = randomUUID();
+    await event(before);
+    vector.mockClear();
+    vector.mockRejectedValueOnce(Error('interrupted')).mockResolvedValue({body:{result:{status:'completed'}}});
+    const run = db.transaction.bind(db);
+    const barrier = vi.spyOn(db,'transaction').mockImplementationOnce(async (work, config) => {
+        const result = await run(work,config);
+        // Separate connection after commit, before the first request to the vector store.
+        await query("update end_user_consents set consent_given=1,consent_timestamp=now() where tenant_id=?",[t]);
+        await query("insert into user_consents_log(id,tenant_id,phone_hash,consent_given) values(uuid(),?,?,1)",[t,key]);
+        await event(randomUUID());
+        return result;
+    });
+    expect((await call()).status).toBe(503);
+    barrier.mockRestore();
+    expect.soft((await call(true, randomUUID())).status).toBe(409);
+    expect.soft((await call(true)).status).toBe(200);
+    expect.soft((await call()).status).toBe(200);
+    expect.soft(vector).toHaveBeenCalledTimes(2);
+    for (const [,filter] of vector.mock.calls) {
+        expect.soft(filter.must).toEqual([{key:'tenant_id',match:{value:t}}, {key:'event_id',match:{any:[before]}}]);
+    }
+    expect(await query('select 1 from end_user_consents where tenant_id=? and consent_given=1',[t])).toHaveLength(1);
+});
+
+it.runIf(!!target)('refuses full erasure on the legacy route', async () => {
+    const req = new NextRequest('http://localhost/', {
+        method: 'POST', body: JSON.stringify({ phoneHash: keys.hash, scope: 'full' }),
+    });
+    const response = await admin(req, {params:Promise.resolve({tenantId:tenant,action:'purge'})});
+    expect(response.status).toBe(400);
+});
+
+it.runIf(!!target)('recovers the committed operation after process loss and a partially completed vector batch', async () => {
+    const t = randomUUID();
+    sessionTenant = t;
+    const key = phoneKeys('1130000000', t).hash;
+    const id = randomUUID();
+    const call = (retryVectors: boolean) => DELETE(new NextRequest('http://localhost/', {
+        method: 'DELETE', headers: { 'Idempotency-Key': id }, body: JSON.stringify({ phoneHash:key, retryVectors }),
+    }), {params:Promise.resolve({tenantId:t})});
+    await query("insert into customer_contacts(id,tenant_id,customer_id,name,phone_hash,phone_encrypted) values(uuid(),?,?,'fixture',?,?)",[t,t,key,cipher]);
+    const ids = Array.from({length:257}, () => randomUUID());
+    await pool.query('insert into frank_events(id,tenant_id,session_id,kind,payload_json,provider,model,latency_ms) values ?',
+        [ids.map(event => [event,t,key,'fixture','{}','fixture','fixture',1])]);
+    vector.mockClear();
+    const run = db.transaction.bind(db);
+    const crash = vi.spyOn(db,'transaction').mockImplementationOnce(async (work, config) => {
+        await run(work,config);
+        throw Error('lost response after commit');
+    });
+    expect((await call(false)).status).toBe(500);
+    crash.mockRestore();
+    expect(vector).not.toHaveBeenCalled();
+    const jobs = () => query("select status,json_length(payload,'$.ids') as size from queue_jobs where tenant_id=?",[t]);
+    expect(await jobs()).toMatchObject([{status:'awaiting_vectors',size:257}]);
+    const completed = {body:{result:{status:'completed'}}};
+    vector.mockResolvedValue(completed).mockResolvedValueOnce(completed).mockRejectedValueOnce(Error('partial'));
+    expect((await call(true)).status).toBe(503);
+    expect((await call(true)).status).toBe(200);
+    expect(await jobs()).toMatchObject([{status:'completed',size:0}]);
+    expect(vector).toHaveBeenCalledTimes(4);
+    const targets = vector.mock.calls.flatMap(([,filter]) => filter.must[1].match.any);
+    expect(new Set(targets)).toEqual(new Set(ids));
+    expect(await query('select 1 from user_consents_log where tenant_id=?',[t])).toHaveLength(1);
 });
