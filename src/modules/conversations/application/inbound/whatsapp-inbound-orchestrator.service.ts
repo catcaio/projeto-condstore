@@ -1,3 +1,4 @@
+import { renewWhatsAppConsent } from '@/modules/privacy/whatsapp-renewal';
 import { phoneKeys } from '@/infra/pii/phone';
 import { inboundMessageDedupRepository } from '@/infra/repositories/inbound-message-dedup.repository';
 import { messageRepository } from '@/infra/repositories/message.repository';
@@ -107,6 +108,12 @@ export const whatsappInboundOrchestrator = {
             return { type: 'ACK_ONLY' };
         }
 
+        // Never route renewal codes (including replays) into CRM or conversation history.
+        if (/^aceito\s+[0-9a-f]{24}\b/i.test(rawBodyText.trim())) {
+            const code = /^aceito ([a-f0-9]{24})$/i.exec(rawBodyText.trim())?.[1];
+            if (code) await renewWhatsAppConsent(tenantId, fromE164, code.toLowerCase());
+            return { type: 'ACK_ONLY' };
+        }
         const messageText = sanitizeMessage(rawBodyText);
 
         // 2. LGPD Consent Check
@@ -154,7 +161,14 @@ export const whatsappInboundOrchestrator = {
                 if (error === denied) return null;
                 throw error;
             });
-        if (!identity) return { type: 'ACK_ONLY' };
+        if (!identity) {
+            if (rawBodyText.trim().toLowerCase() === 'aceito') {
+                const code = await renewWhatsAppConsent(tenantId, fromE164);
+                if (code) return { type: 'AUTO_REPLY_ALLOWED',
+                    text: `Para aceitar novamente a política de privacidade, responda em até 5 minutos com ACEITO ${code}` };
+            }
+            return { type: 'ACK_ONLY' };
+        }
         structuredLogger.info('whatsapp_orchestrator_step', { step: 'customer_resolvido', tenantId, messageSid, requestId, customerId: identity.customerId });
 
         const aliases = [...keys.contact, ...keys.message];
