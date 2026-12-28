@@ -1,3 +1,4 @@
+import { checkPhoneWork, currentPhoneWork } from './phone-work';
 import { effectiveConsent } from '../pii/consent';
 import { decryptString } from '../pii/crypto';
 import { phoneKeys } from '../pii/phone';
@@ -9,7 +10,7 @@ import { randomUUID } from 'crypto';
 type Transaction = Parameters<Parameters<Awaited<ReturnType<typeof getDb>>['transaction']>[0]>[0];
 
 export const endUserConsentRepository = {
-    async getConsent(tenantId: string, phoneHash: string, aliases: string[] = [], transaction?: Transaction) {
+    async getConsent(tenantId: string, phoneHash: string, aliases: string[] = [], transaction?: Transaction, forWrite = false) {
         const db = transaction ?? await getDb();
         // Hash-only readers must not bypass revocations under other versions.
         if (!aliases.length) {
@@ -38,6 +39,9 @@ export const endUserConsentRepository = {
         if (keys.hash !== phoneHash || records.some(row => !hashes.includes(row.phoneHash))) return denial ?? null;
         const history = await db.select().from(userConsentsLog).where(and(
             eq(userConsentsLog.tenantId, tenantId), inArray(userConsentsLog.phoneHash, hashes)));
+        if ((forWrite || currentPhoneWork()) && !checkPhoneWork(tenantId, phoneHash, history)) {
+            throw Error('STALE_PHONE_WORK');
+        }
         return effectiveConsent(phoneHash, records, history);
     },
 
@@ -63,6 +67,7 @@ export const endUserConsentRepository = {
                 eq(endUserConsents.tenantId, tenantId), inArray(endUserConsents.phoneHash, hashes))).for('update');
             const history = await tx.select().from(userConsentsLog).where(and(
                 eq(userConsentsLog.tenantId, tenantId), inArray(userConsentsLog.phoneHash, hashes))).for('update');
+            if (currentPhoneWork() && !checkPhoneWork(tenantId, phoneHash, history)) return false;
             const revocations = history.filter(row => !row.consentGiven);
             // A delayed webhook can arrive after revocation. Receipt is not proof
             // that the user's decision postdates it. Compare at DB precision.

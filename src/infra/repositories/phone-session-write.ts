@@ -1,3 +1,4 @@
+import { currentPhoneWork } from './phone-work';
 import { createHash } from 'node:crypto';
 import { and, eq, inArray } from 'drizzle-orm';
 import { queueJobs } from '@/drizzle/schema';
@@ -37,16 +38,15 @@ export async function phoneSessionWrite<T>(
     write: (db: Db | Tx) => Promise<T>,
 ): Promise<T> {
     const db = await getDb();
-    if (!sessionId) return write(db);
-    if (!sessionId.startsWith('v1:')) {
-        return db.transaction(async tx => {
-            await assertNotRetired(tx, tenantId, sessionId);
-            return write(tx);
-        }, { isolationLevel: 'serializable' });
-    }
+    const scope = currentPhoneWork();
+    if (!sessionId && !scope) return write(db);
     return db.transaction(async tx => {
-        const grant = await endUserConsentRepository.getConsent(tenantId, sessionId, aliases, tx);
-        if (!grant?.consentGiven) throw new Error('INBOUND_CONSENT_CHANGED');
+        if (sessionId && !sessionId.startsWith('v1:')) await assertNotRetired(tx, tenantId, sessionId);
+        const hash = sessionId?.startsWith('v1:') ? sessionId : scope?.hash;
+        if (hash) {
+            const grant = await endUserConsentRepository.getConsent(tenantId, hash, aliases, tx, true);
+            if (!grant?.consentGiven) throw new Error('INBOUND_CONSENT_CHANGED');
+        }
         return write(tx);
     }, { isolationLevel: 'serializable' });
 }

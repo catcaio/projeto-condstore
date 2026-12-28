@@ -1,3 +1,4 @@
+import { withPhoneWork } from '@/infra/repositories/phone-work';
 import { renewWhatsAppConsent } from '@/modules/privacy/whatsapp-renewal';
 import { phoneKeys } from '@/infra/pii/phone';
 import { inboundMessageDedupRepository } from '@/infra/repositories/inbound-message-dedup.repository';
@@ -96,6 +97,11 @@ function resolveSuggestionIntent(intent: string, hasSingleProduct: boolean, hasF
 
 export const whatsappInboundOrchestrator = {
     async process(payload: WebhookOrchestratorPayload): Promise<InboundReplyPolicy> {
+        return withPhoneWork(payload.tenantId, payload.fromE164, () => processDelivery(payload));
+    }
+};
+
+async function processDelivery(payload: WebhookOrchestratorPayload): Promise<InboundReplyPolicy> {
         const { tenantId, messageSid, accountSid, fromE164, fromHash, toPhone, rawBodyText, requestId } = payload;
         const processingStartTime = Date.now();
 
@@ -797,5 +803,4 @@ export const whatsappInboundOrchestrator = {
         });
 
         return policyResolution;
-    }
-};
+}

@@ -16,6 +16,7 @@ const selectChain = vi.hoisted(() => ({
 }));
 
 const mockDb = vi.hoisted(() => ({
+    transaction: (work: (tx: unknown) => Promise<unknown>) => work(mockDb),
     insert: vi.fn().mockReturnThis(),
     values: vi.fn().mockResolvedValue(undefined),
     select: vi.fn().mockReturnValue(selectChain),

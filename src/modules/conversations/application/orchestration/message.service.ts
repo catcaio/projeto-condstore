@@ -51,7 +51,7 @@ export const messageService = {
             // Resolution and consent may have changed during intent processing.
             const keys = phoneKeys(params.fromPhone, params.tenantId);
             const decision = await endUserConsentRepository.getConsent(params.tenantId, keys.hash,
-                [...keys.contact, ...keys.message], tx);
+                [...keys.contact, ...keys.message], tx, true);
             if (!decision?.consentGiven) throw new Error('INBOUND_CONSENT_CHANGED');
             const identity = await resolveCustomerByPhone(params.tenantId, keys.e164, tx);
             const [thread] = await tx.select().from(conversations).where(and(

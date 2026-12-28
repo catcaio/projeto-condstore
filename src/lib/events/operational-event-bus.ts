@@ -12,6 +12,7 @@
 import { structuredLogger } from '@/infra/log/logger';
 import { isValidEventDomain, type EventDomain } from './event-domains';
 import { operationalEvents } from '@/drizzle/schema';
+import { currentPhoneWork } from '@/infra/repositories/phone-work';
 import { phoneSessionWrite } from '@/infra/repositories/phone-session-write';
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -99,7 +100,7 @@ export async function publishOperationalEvent(
     try {
         validateInput(input);
 
-        const phoneSession = input.sessionId?.startsWith('v1:');
+        const phoneSession = !!currentPhoneWork() || input.sessionId?.startsWith('v1:');
         const notify = () => {
             // Notify in-memory subscribers (e.g. Frank Observer real-time telemetry)
             for (const listener of listeners) {

@@ -53,7 +53,7 @@ export class FunnelRepository {
 
             const written = await db.transaction(async tx => {
                 const decision = await endUserConsentRepository.getConsent(input.tenantId, hash,
-                    [...keys.contact, ...keys.message], tx);
+                    [...keys.contact, ...keys.message], tx, true);
                 if (!decision?.consentGiven) return false;
                 const current = await resolveCustomerByPhone(input.tenantId, e164, tx);
                 const expected = input.identity;

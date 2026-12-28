@@ -15,6 +15,10 @@ const mockResolveContextualIntent = vi.fn().mockImplementation((text: string) =>
     return { intent: 'SUPPORT', confidence: 0.9, entities: [] };
 });
 
+vi.mock('@/infra/db', () => ({ getDb: async () => ({
+    select: () => ({ from: () => ({ where: async () => [] }) }),
+}) }));
+
 vi.mock('@/modules/frank/intent-resolver', () => ({
     resolveIntent: (...args: any[]) => mockResolveIntent(...args),
     resolveContextualIntent: (...args: any[]) => mockResolveContextualIntent(...args)

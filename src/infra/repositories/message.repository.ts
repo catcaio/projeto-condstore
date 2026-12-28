@@ -1,3 +1,4 @@
+import { checkTransportWork } from './phone-work';
 import { endUserConsentRepository } from './end-user-consent.repository';
 import { getDb } from '../db';
 import { eq, desc, and, sql, inArray } from 'drizzle-orm';
@@ -105,14 +106,19 @@ export class MessageRepository {
                 const keys = phoneKeys(e164, record.tenantId);
                 const written = await db.transaction(async tx => {
                     const decision = await endUserConsentRepository.getConsent(record.tenantId, hash,
-                        [...keys.contact, ...keys.message], tx);
+                        [...keys.contact, ...keys.message], tx, true);
                     if (!decision?.consentGiven) return false;
                     await tx.insert(messages).values(recordToPersist);
                     return true;
                 }, { isolationLevel: 'serializable' });
                 if (!written) return;
             } else {
-                await db.insert(messages).values(recordToPersist);
+                const written = await db.transaction(async tx => {
+                    if (!await checkTransportWork(tx, record.tenantId, record.fromPhone)) return false;
+                    await tx.insert(messages).values(recordToPersist);
+                    return true;
+                }, { isolationLevel: 'serializable' });
+                if (!written) return;
             }
 
             if (redisClient.isAvailable()) {
