@@ -21,4 +21,18 @@ it('scopes every counter and describes the partial transport operation',async ()
     for (const scope of scopes) expect.soft(scope).toContain('fixture');
     expect.soft(html).not.toMatch(/Hard Purge|Purges Executed|forgotten/);
     expect(html).toContain('Excluir mensagens de transporte');
+    expect(html).toContain('Minimizar dados vinculados');
+    expect(html).toContain('Não certifica exclusão integral');
+});
+
+it('keeps identity hashes and renewal commands out of structured context', async () => {
+    const { structuredLogger } = await import('@/infra/log/logger');
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+        structuredLogger.info('fixture', { fromHash: 'synthetic-key', sessionId: 'synthetic-key', body: 'ACEITO synthetic' });
+        expect(log).toHaveBeenCalled();
+        expect(JSON.stringify(log.mock.calls)).not.toContain('synthetic');
+    } finally {
+        log.mockRestore();
+    }
 });
