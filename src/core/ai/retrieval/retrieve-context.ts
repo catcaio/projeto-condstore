@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readFile, realpath } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { documentChunks, documents } from './documents.mjs';
 import { piiRedactor } from '../pii-redactor';
 import { embed } from '@/infra/ai/embeddings.client';
 import { getQdrantCollectionName, searchPoints } from '@/infra/vector/qdrant.client';
@@ -57,8 +56,6 @@ interface QdrantSearchBody {
   result?: QdrantSearchItem[];
 }
 
-// Only release-reviewed repository documents may supply prompt text.
-const documents = new Set(['README.md', 'docs/README.md', 'docs/brand-identity.md']);
 const fields = ['tenant_id', 'source', 'path', 'chunk_index', 'created_at'];
 type Reference = { path: string; index: number; score: number; created: string };
 const docCache = new Map<string, { expires: number; refs: Reference[] }>();
@@ -68,23 +65,10 @@ function reference({ score, payload }: QdrantSearchItem, tenant: string): Refere
     || Object.keys(payload).some(key => key !== 'text' && !fields.includes(key))
     || typeof score !== 'number' || !Number.isFinite(score)) return;
   const { path, chunk_index: index, created_at: created } = payload;
-  if (typeof path !== 'string' || !documents.has(path)
+  if (typeof path !== 'string' || !documents.includes(path)
     || typeof index !== 'number' || !Number.isSafeInteger(index) || index < 0
     || typeof created !== 'string' || !Number.isFinite(Date.parse(created))) return;
   return { path, index, score, created: new Date(created).toISOString() };
-}
-
-async function loadDocument(path: string): Promise<string> {
-  try {
-    const file = resolve(process.cwd(), path);
-    if (!documents.has(path) || await realpath(file) !== file) return '';
-    const content = await readFile(file, 'utf8');
-    return piiRedactor.sanitizeInput(content.replace(/^---\s*\n[\s\S]*?\n---\s*\n?/, '')
-      .replace(/\r\n/g, '\n').replace(/[ \t]+\n/g, '\n').replace(/[ \t]{2,}/g, ' ')
-      .replace(/\n{3,}/g, '\n\n'));
-  } catch {
-    return '';
-  }
 }
 
 export async function retrieveContext(input: RetrieveContextInput): Promise<RetrieveContextResult> {
@@ -119,14 +103,10 @@ export async function retrieveContext(input: RetrieveContextInput): Promise<Retr
   }
 
   const chunks: RetrievedChunk[] = [];
-  const files = new Map<string, string>();
+  const files = new Map<string, string[]>();
   for (const { path, index, score, created } of refs) {
-    if (!files.has(path)) files.set(path, await loadDocument(path));
-    const content = files.get(path)!;
-    // Default chunk size and overlap from ingest-docs-to-qdrant.mjs.
-    const start = index * (800 - 120);
-    if (index && start + 120 >= content.length) continue;
-    const text = content.slice(start, start + 800).trim();
+    if (!files.has(path)) files.set(path, await documentChunks(path).catch(() => []));
+    const text = files.get(path)![index];
     const id = `repo:${path}:${index}`;
     if (!text || chunks.some(c => c.meta.event_id === id)) continue;
     chunks.push({ score, text, meta: { event_id: id, created_at: created, source: 'repo', path, chunk_index: index } });
