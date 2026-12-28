@@ -32,4 +32,45 @@ Compare os vínculos com o estado inicial, confirme que o segundo tenant não mu
 
 Use o MySQL efêmero criado pelo workflow de cobertura. O mesmo servidor em loopback precisa conter o banco descartável `cas_test` e o banco separado `privacy_test`, com o esquema Drizzle atual. Com `TEST_DATABASE_URL` apontando exclusivamente a esse `cas_test`, rode `npx vitest run phone-mysql.test.ts`. As fixtures usam tenants aleatórios. O servidor deve ser descartado após o ensaio.
 
-A rota de exclusão por telefone responde com HTTP 503 e `vector_cleanup_pending` se o SQL foi confirmado e a limpeza vetorial falhou. Reenvie apenas o mesmo identificador com `retryVectors: true` após verificar se a negativa permanece vigente. Esse caminho não repete a exclusão SQL. Se houver novo aceite, divergência ou falha de consulta, interrompa a repetição e reconcilie. O serviço vetorial não participa da transação SQL. Mantenha os escritores suspensos durante a reconciliação. A ação administrativa legada de purge por telefone cobre apenas revogação e mensagens de transporte.
+O teste `rollback.test.ts` amplia a projeção de mensagens em memória com `from_phone_hash`. Verifica duas passagens sem reescrita na segunda, restauração de valores distintos e aborto de todo o lote se um dos dois hashes mudar antes da reversão. Exercita separadamente aceite posterior e nova negativa. O teste modela o conflito em uma cópia e não implementa um migrador. O script de simulação não escreve nem certifica a integridade do segundo hash.
+
+## Retenção por finalidade e limites de autorização
+
+A [política pública, §§ 2 e 4–5](<../../src/app/(public)/privacidade/page.tsx>) vincula a guarda operacional à necessidade do serviço e prevê solicitação de exclusão. Os 30 minutos de inatividade referem-se à sessão. A [política de dados brutos](../data-retention.md) delimita tabelas específicas. Nenhuma dessas fontes fixa prazo para a transcrição, o vínculo do contato ou a prova de consentimento. A decisão sobre finalidade, prazo, evento inicial, acesso e descarte desses registros permanece pendente. Este ensaio não atribui uma base legal nem autoriza guarda indefinida.
+
+As rotas administrativas exigem sessão com papel de administrador e tenant correspondente. A permissão técnica de chamar a rota não decide o destino dos dados. Confira apenas identidades verificadas, em um tenant por vez. Interrompa a operação diante de ambiguidade, consulta incompleta ou vínculo incompatível. Um telefone compartilhado não autoriza inferir a organização nem excluir dados de todos os contatos.
+
+### Matriz de verificação por telefone
+
+Referência anterior em `bf9d0dc`. O DELETE de telefone já revogava, removia registros de transporte e funil e solicitava limpeza vetorial por uma chave. O texto de sucesso anterior excedia esse alcance. A matriz descreve o escopo parcial de `DELETE purge-user` e o que verificar com fixtures na exportação `POST export-user`. Inspecione o [esquema](../../src/drizzle/schema.ts) e os [handlers](../../src/app/api/tenants/%5BtenantId%5D/privacy) ao revalidar.
+
+| Registro e finalidade | Resultado do pedido parcial | Conteúdo preservado e efeito |
+|---|---|---|
+| `messages`, transporte | Remove linhas das chaves verificadas. A exportação prévia projeta campos da mensagem, inclusive o campo de corpo armazenado. | A remoção não alcança a transcrição em outra tabela. O histórico de transporte fica indisponível. |
+| `freight_funnel_events`, etapas comerciais | Remove eventos vinculados. A exportação prévia inclui etapa e origem. | Métricas já consolidadas em `metrics_daily` ficam fora dessa operação. Pode haver diferença entre totais históricos e recontagem dos eventos. |
+| `conversations`, `conversation_messages`, `conversation_assignments`, atendimento | Preserva cabeçalho, telefone cifrado, chave, vínculos, atribuições, texto, metadados e referências do provedor. A exportação inclui uma projeção das mensagens vinculadas. | Operadores autorizados ainda podem consultar a conversa no Cockpit. O texto livre pode identificar pessoas e não é um log mínimo de auditoria. |
+| `customer_contacts`, `customers`, CRM | Preserva nome, canais disponíveis, chaves e vínculo com cliente e organização. | O CRM pode reconhecer novo atendimento. Retirar o vínculo exige tratar reentrada, duplicações e números compartilhados. |
+| `end_user_consents` e `user_consents_log`, decisão e evidência | Mantém negativa e histórico. A exportação inclui decisão efetiva e histórico. | Permanecem chaves, decisões, datas, origem, contadores e eventual hash de IP. Excluir a negativa sem proteção equivalente pode reabilitar um acesso indevido. |
+| `frank_events`, pontos vetoriais e `queue_jobs`, recuperação e repetição | Solicita limpeza apenas dos pontos do lote de eventos identificado no tenant. A fila guarda IDs enquanto a limpeza está pendente e limpa esses IDs ao concluir. | Eventos SQL, conteúdo associado e registro da operação permanecem fora da remoção de pontos. A confirmação SQL isolada não comprova limpeza vetorial. |
+| Deduplicação, eventos operacionais, registros de auditoria e cópias externas | A rota não certifica eliminação desses registros, de backups ou de cópias do provedor. | A deduplicação evita reprocessamento. A existência e o ciclo de vida de cópias externas exigem conferência própria. |
+| Organizações, contas, sites, pedidos, documentos fiscais, comprovantes e linhas do tempo | Fora do escopo telefônico. Não usar a operação de organização como extensão da exclusão pessoal. | Preserva o funcionamento de pedidos, faturamento e logística e evita afetar terceiros. |
+
+`POST revoke` altera a decisão sem apagar conteúdo. O `POST purge` legado por telefone limita-se a revogar e remover mensagens de transporte. Ele preserva também funil e vetores. O `POST export` legado fornece um resumo da decisão. Nenhuma dessas respostas certifica portabilidade ou eliminação integral.
+
+### Prazos existentes e operações suspensas
+
+- A política de dados brutos indica 180 dias para eventos públicos, funil e logs de simulação de frete, 365 para cliques de atribuição e 30 para deduplicação de entrada. O [configurador](../../src/infra/config/data-retention.ts) prevê ainda tratamento de dados pessoais de mensagens e funil em 30 e 90 dias por padrão. O [cron](../../src/modules/jobs/cleanupRetention.ts) adota um padrão geral diferente de 90 dias quando faltam configurações específicas. Confira a configuração efetiva antes de qualquer decisão.
+- A [limpeza de métricas](../../src/modules/metrics/retention-cleanup.service.ts) trata lotes globais e ainda referencia a coluna legada de origem da mensagem. Mantenha suspensos o job interno e o cron correspondente nesta transição. Nenhuma dessas configurações comprova que houve limpeza. Manter chaves relacionáveis após retirar o texto não garante anonimização.
+- O [simulador de retenção](../../scripts/lgpd-purge-retention.ts) por tenant conta mensagens estritamente anteriores ao corte configurado, com padrão técnico de 30 dias, referência v1 coincidente, contato único e negativa com histórico. Só conte em ambiente descartável. Não extrapole esse valor para transcrições ou outros registros. O job da Central do Comprador por `purge_at` tem finalidade separada.
+
+### Decisão pendente e bloqueio de exclusão completa
+
+1. Se a continuidade do atendimento justificar conservar conteúdo, delimitar por finalidade os campos, perfis autorizados, prazo e revisão. A conversa continuará acessível e o pedido de eliminação integral ficará pendente.
+2. Se bastar manter indicadores e evidência de decisão, avaliar eliminar texto, metadados livres e cópias vinculáveis, conservando agregados e uma prova restrita com tenant, identificador necessário ao bloqueio, decisão, data e origem. Justificar separadamente campos extras. A prova ainda será vinculável. O Cockpit perderá a leitura integral da conversa.
+3. Se for necessário desfazer o vínculo pessoal, avaliar a remoção das referências verificadas e a anonimização irreversível do conteúdo remanescente, inclusive derivados. Antes disso, definir como respeitar negativas e tratar novo contato sem reassociação indevida. Validar perda de histórico, exportação e reentrada sem alterar registros de terceiros ou fiscais.
+
+Até a decisão, rejeite pedidos de eliminação completa ou de escopo adicional antes de qualquer escrita. Teste que o retorno não indica sucesso, que não há alteração SQL nem chamada vetorial e que o pedido não é convertido silenciosamente em limpeza parcial. Na limpeza parcial informe explicitamente o que permaneceu. Preserve o pedido de exclusão integral para análise humana.
+
+### Repetição da limpeza vetorial em teste
+
+Cada `DELETE purge-user` por telefone exige o cabeçalho `Idempotency-Key` com UUID v4 gerado pelo cliente. Se o SQL foi confirmado e a limpeza vetorial ficou pendente, confira `queue_jobs` no estado `awaiting_vectors`. Reenvie o mesmo UUID e o mesmo `phoneHash` original com `retryVectors: true`. A repetição deve alcançar somente os IDs já capturados, mesmo após novo aceite, sem revogar outra vez ou excluir mensagens recentes. Sem lote correspondente espere HTTP 409 e interrompa. Não gere outro UUID para contornar a divergência. Verifique a remoção dos IDs da fila ao concluir e a preservação dos eventos posteriores.

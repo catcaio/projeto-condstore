@@ -13,7 +13,7 @@ export function PrivacyControlsClient({ tenantId }: { tenantId: string }) {
             return;
         }
 
-        if (action === 'purge' && !confirm('ATENÇÃO: Este comando força a remoção de todos os dados vetoriais, logs e chaves de retenção associados à esta identidade. Deseja prosseguir de forma irreversível?')) {
+        if (action === 'purge' && !confirm('Revogar o consentimento e excluir as mensagens de transporte? A transcrição do atendimento, os contatos, o funil, os vetores e o histórico de consentimento permanecem. A remoção das mensagens é irreversível.')) {
             return;
         }
 
@@ -23,23 +23,14 @@ export function PrivacyControlsClient({ tenantId }: { tenantId: string }) {
         try {
             const endpoint = `/api/tenants/${tenantId}/privacy/${action}`;
 
-            const reqInit: RequestInit = {
-                method: action === 'export' ? 'GET' : 'POST',
+            const res = await fetch(endpoint, {
+                method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-            };
-
-            if (action !== 'export') {
-                reqInit.body = JSON.stringify({ phoneHash });
-            } else {
-                reqInit.method = 'POST'; // We'll force export to POST to securely pass the hash in body
-                reqInit.body = JSON.stringify({ phoneHash });
-            }
-
-            const res = await fetch(endpoint, reqInit);
-
+                body: JSON.stringify({ phoneHash: phoneHash.trim() }),
+            });
             if (!res.ok) {
-                const data = await res.json().catch(() => ({}));
-                throw new Error(data.error || 'Erro processando requisição');
+                throw new Error(res.status === 409 ? 'Identidade exige revisão.' :
+                    'Não foi possível confirmar a ação. Confira o histórico antes de tentar novamente.');
             }
 
             if (action === 'export') {
@@ -51,9 +42,15 @@ export function PrivacyControlsClient({ tenantId }: { tenantId: string }) {
                 document.body.appendChild(a);
                 a.click();
                 a.remove();
-                setFeedback({ type: 'success', msg: 'Documento gerado e baixado.' });
+                setFeedback({ type: 'success', msg: 'Resumo de consentimento baixado.' });
             } else {
-                setFeedback({ type: 'success', msg: `Ação '${action}' executada com sucesso.` });
+                const result = await res.json();
+                if (!result.success || (action === 'purge' && result.completeErasure !== false)) {
+                    throw new Error('Resultado não confirmado. Confira o histórico.');
+                }
+                setFeedback({ type: 'success', msg: action === 'purge'
+                    ? 'Consentimento revogado. Mensagens de transporte removidas. A transcrição e os demais registros permanecem.'
+                    : 'Consentimento revogado. Nenhum conteúdo foi excluído.' });
             }
 
         } catch (e: any) {
@@ -67,12 +64,12 @@ export function PrivacyControlsClient({ tenantId }: { tenantId: string }) {
         <div className="p-6 bg-white rounded-xl shadow border border-gray-100 mt-8">
             <h3 className="text-lg font-semibold border-b pb-4 mb-4">Controles Manuais de Operação</h3>
             <p className="text-sm text-gray-500 mb-6">
-                Ações de LGPD forçadas via Admin. Estas ações disparam tráfego irreversível nos datastores e RAGs logando purges permanentes.
+                A exclusão parcial revoga o consentimento e remove apenas mensagens de transporte. A transcrição do atendimento, os contatos, o funil, os vetores e o histórico de consentimento permanecem. Encaminhe pedidos de exclusão integral para análise.
             </p>
 
             <div className="flex flex-col gap-4 max-w-md">
                 <div>
-                    <label className="block text-xs font-semibold text-gray-700 mb-1">Target Phone Hash (Identity)</label>
+                    <label className="block text-xs font-semibold text-gray-700 mb-1">Hash do telefone</label>
                     <input
                         type="text"
                         className="w-full text-sm font-mono p-2 border border-gray-300 rounded focus:ring-2 focus:ring-blue-500 outline-none"
@@ -82,27 +79,27 @@ export function PrivacyControlsClient({ tenantId }: { tenantId: string }) {
                     />
                 </div>
 
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
                     <button
                         onClick={() => handleAction('export')}
                         disabled={loading}
                         className="px-3 py-2 bg-gray-100 hover:bg-gray-200 text-gray-800 text-xs font-semibold rounded disabled:opacity-50"
                     >
-                        Export Profile
+                        Baixar resumo de consentimento
                     </button>
                     <button
                         onClick={() => handleAction('revoke')}
                         disabled={loading}
                         className="px-3 py-2 bg-amber-100 hover:bg-amber-200 text-amber-800 text-xs font-semibold rounded disabled:opacity-50"
                     >
-                        Force Revoke
+                        Revogar consentimento
                     </button>
                     <button
                         onClick={() => handleAction('purge')}
                         disabled={loading}
                         className="px-3 py-2 bg-red-600 hover:bg-red-700 text-white text-xs font-semibold rounded disabled:opacity-50"
                     >
-                        Hard Purge
+                        Excluir mensagens de transporte
                     </button>
                 </div>
 
