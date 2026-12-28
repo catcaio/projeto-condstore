@@ -42,10 +42,12 @@ export const endUserConsentRepository = {
     },
 
     async recordOptIn(tenantId: string, phoneHash: string, source: string,
-        inbound: { phone: string; contactId: string | null; receivedAt: number; isNew: boolean }, ipHash?: string) {
-        const db = await getDb();
-        return db.transaction(async (tx) => {
-            const now = new Date();
+        inbound: {
+            phone: string; contactId: string | null; receivedAt: number; isNew: boolean;
+            // Only a trusted adapter with independent evidence can supply this.
+            verifiedDecisionAt?: number;
+        }, transaction?: Transaction, ipHash?: string) {
+        const record = async (tx: Transaction) => {
             const keys = phoneKeys(inbound.phone, tenantId);
             if (keys.hash !== phoneHash || !inbound.contactId) return false;
             const [owner] = await tx.select({ id: tenants.id }).from(tenants)
@@ -62,13 +64,20 @@ export const endUserConsentRepository = {
             const history = await tx.select().from(userConsentsLog).where(and(
                 eq(userConsentsLog.tenantId, tenantId), inArray(userConsentsLog.phoneHash, hashes))).for('update');
             const revocations = history.filter(row => !row.consentGiven);
-            const receivedSecond = Math.floor(inbound.receivedAt / 1000) * 1000;
+            // A delayed webhook can arrive after revocation. Receipt is not proof
+            // that the user's decision postdates it. Compare at DB precision.
+            const decision = inbound.verifiedDecisionAt;
+            if (decision !== undefined && (!Number.isSafeInteger(decision) || decision <= 0 ||
+                decision > inbound.receivedAt || decision > Date.now())) return false;
+            const now = new Date(decision ?? Date.now());
+            const decisionSecond = Math.floor(now.getTime() / 1000) * 1000;
             // A blocked-attempt placeholder is not a recorded revocation.
             const denied = records.filter(row => !row.consentGiven &&
                 (row.phoneHash !== phoneHash || row.consentSource || !row.blockedAttempts));
-            if ((inbound.isNew && (denied.length || revocations.length)) ||
+            if ((revocations.length && decision === undefined) ||
+                (inbound.isNew && (denied.length || revocations.length)) ||
                 !denied.every(row => revocations.some(event => event.phoneHash === row.phoneHash)) ||
-                !revocations.every(row => row.timestamp.getTime() < receivedSecond)) return false;
+                !revocations.every(row => row.timestamp.getTime() < decisionSecond)) return false;
 
             // Upsert the main consent record
             await tx
@@ -102,7 +111,8 @@ export const endUserConsentRepository = {
                 source,
             });
             return true;
-        });
+        };
+        return transaction ? record(transaction) : (await getDb()).transaction(record);
     },
 
     async revokeConsent(tenantId: string, phoneHash: string, source: string, ipHash?: string) {

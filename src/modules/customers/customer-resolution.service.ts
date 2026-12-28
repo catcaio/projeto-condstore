@@ -4,10 +4,12 @@ import { hashPhoneForTenant } from '@/infra/pii/phone';
 import { encryptString } from '@/infra/pii/crypto';
 import { randomUUID } from 'crypto';
 
+type IdentityTx = Parameters<Parameters<typeof withIdentityLock>[1]>[0];
+
 export const customerResolutionService = {
-    async resolveOrCreateCustomer(tenantId: string, phone: string, nameFallback: string = 'Novo Lead WhatsApp'): Promise<{ customerId: string, organizationId: string, isNew: boolean, contactId: string | null }> {
+    async resolveOrCreateCustomer(tenantId: string, phone: string, nameFallback: string = 'Novo Lead WhatsApp', transaction?: IdentityTx): Promise<{ customerId: string, organizationId: string, isNew: boolean, contactId: string | null }> {
         const { hash, e164 } = hashPhoneForTenant(phone, tenantId);
-        return withIdentityLock(tenantId, async db => {
+        const resolve = async (db: IdentityTx) => {
             const existing = await resolveCustomerByPhone(tenantId, e164, db);
             if (existing) {
                 const { customerId, organizationId, contactId } = existing;
@@ -29,6 +31,7 @@ export const customerResolutionService = {
                 phoneHash: hash, phoneEncrypted: encryptString(e164), isPrimary: true,
             });
             return { customerId, organizationId, contactId, isNew: true };
-        });
+        };
+        return transaction ? resolve(transaction) : withIdentityLock(tenantId, resolve);
     }
 };

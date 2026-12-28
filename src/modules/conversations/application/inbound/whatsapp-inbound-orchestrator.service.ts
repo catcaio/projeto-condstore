@@ -8,7 +8,7 @@ import { encryptString } from '@/infra/pii/crypto';
 import { sanitizeMessage } from '@/lib/validation';
 import { conversationService } from '@/modules/conversations/application/orchestration/conversation.service';
 import { catalogService } from '@/modules/catalog/catalog.service';
-import { resolveCustomerByPhone } from '@/modules/customers/identity-resolver/identity-resolver.service';
+import { withIdentityLock } from '@/modules/customers/identity-resolver/identity-resolver.service';
 import { customerResolutionService } from '@/modules/customers/customer-resolution.service';
 import { freightService } from '@/modules/fulfillment/freight/freight.service';
 import { funnelRepository, FunnelStage } from '@/modules/funnel/funnel.repository';
@@ -139,35 +139,48 @@ export const whatsappInboundOrchestrator = {
         // 3. Central Customer Resolution (Find or Create)
         structuredLogger.info('whatsapp_orchestrator_step', { step: 'iniciando_resolucao_customer', tenantId, messageSid, requestId, fromHash });
         const contactName = payload.profileName || 'Novo Lead WhatsApp';
-        const identity = await customerResolutionService.resolveOrCreateCustomer(tenantId, fromE164, contactName);
-        // Resolve shared or incomplete contacts before persisting a grant.
-        if (!hasConsent) {
-            const accepted = await endUserConsentRepository.recordOptIn(tenantId, fromHash, 'whatsapp_frank', {
-                phone: fromE164, contactId: identity.contactId, receivedAt: processingStartTime, isNew: identity.isNew,
+        const denied = new Error('OPT_IN_DENIED');
+        const identity = hasConsent
+            ? await customerResolutionService.resolveOrCreateCustomer(tenantId, fromE164, contactName)
+            : await withIdentityLock(tenantId, async tx => {
+                const candidate = await customerResolutionService.resolveOrCreateCustomer(tenantId, fromE164, contactName, tx);
+                const accepted = await endUserConsentRepository.recordOptIn(tenantId, fromHash, 'whatsapp_frank', {
+                    phone: fromE164, contactId: candidate.contactId, receivedAt: processingStartTime, isNew: candidate.isNew,
+                }, tx);
+                // Abort the transaction so a rejected attempt cannot create its own proof of identity.
+                if (!accepted) throw denied;
+                return candidate;
+            }).catch(error => {
+                if (error === denied) return null;
+                throw error;
             });
-            if (!accepted) return { type: 'ACK_ONLY' };
-        }
+        if (!identity) return { type: 'ACK_ONLY' };
         structuredLogger.info('whatsapp_orchestrator_step', { step: 'customer_resolvido', tenantId, messageSid, requestId, customerId: identity.customerId });
 
-        if (identity.isNew) {
-            structuredLogger.info('new_lead_captured', {
-                tenantId, phoneHash: fromHash, customerId: identity.customerId, organizationId: identity.organizationId, eventType: 'new_lead_captured',
-            });
-            await publishOperationalEvent({
-                tenantId, eventType: 'new_lead_captured', eventDomain: 'ACQUISITION',
-                customerId: identity.customerId, sessionId: fromHash,
-                payload: { contactId: identity.contactId, organizationId: identity.organizationId, customerId: identity.customerId, source: 'whatsapp', nameFallback: contactName },
-            });
-        } else {
-            structuredLogger.info('customer_matched_to_conversation', {
-                tenantId, phoneHash: fromHash, contactId: identity.contactId, organizationId: identity.organizationId, customerId: identity.customerId, eventType: 'customer_matched_to_conversation',
-            });
-            await publishOperationalEvent({
-                tenantId, eventType: 'customer_matched_to_conversation', eventDomain: 'OPERATIONS',
-                customerId: identity.customerId, sessionId: fromHash,
-                payload: { contactId: identity.contactId, organizationId: identity.organizationId, customerId: identity.customerId },
-            });
-        }
+        const stillAllowed = async () => (await endUserConsentRepository.getConsent(
+            tenantId, fromHash, [...keys.contact, ...keys.message],
+        ))?.consentGiven === true;
+        const publishIdentity = async () => {
+            if (identity.isNew) {
+                structuredLogger.info('new_lead_captured', {
+                    tenantId, phoneHash: fromHash, customerId: identity.customerId, organizationId: identity.organizationId, eventType: 'new_lead_captured',
+                });
+                await publishOperationalEvent({
+                    tenantId, eventType: 'new_lead_captured', eventDomain: 'ACQUISITION',
+                    customerId: identity.customerId, sessionId: fromHash,
+                    payload: { contactId: identity.contactId, organizationId: identity.organizationId, customerId: identity.customerId, source: 'whatsapp' },
+                });
+            } else {
+                structuredLogger.info('customer_matched_to_conversation', {
+                    tenantId, phoneHash: fromHash, contactId: identity.contactId, organizationId: identity.organizationId, customerId: identity.customerId, eventType: 'customer_matched_to_conversation',
+                });
+                await publishOperationalEvent({
+                    tenantId, eventType: 'customer_matched_to_conversation', eventDomain: 'OPERATIONS',
+                    customerId: identity.customerId, sessionId: fromHash,
+                    payload: { contactId: identity.contactId, organizationId: identity.organizationId, customerId: identity.customerId },
+                });
+            }
+        };
 
         structuredLogger.info('whatsapp_orchestrator_step', { step: 'iniciando_resolucao_conversation', tenantId, messageSid, requestId, fromHash });
         const conversation = await conversationService.findOrCreateConversationByPhone(
@@ -195,6 +208,8 @@ export const whatsappInboundOrchestrator = {
             });
 
 
+            if (!await stillAllowed()) return { type: 'ACK_ONLY' };
+            await publishIdentity();
             void webhookEventRepository.markProcessed('twilio_frank', messageSid);
             return resolveInboundReplyPolicy({
                 tenantId, phoneHash: fromHash, conversationState: conversation.status as any,
@@ -202,7 +217,46 @@ export const whatsappInboundOrchestrator = {
             });
         }
 
-        // 3.5 Attribution Extraction
+        // 4. NLP Intent Context & Resolution
+        const originalSessionState = await getSessionState(tenantId, fromHash);
+        let sessionAnchors: SessionAnchors | null = null;
+        let autoResponsesCount = 0;
+
+        if (originalSessionState) {
+            autoResponsesCount = originalSessionState.autoResponsesCount;
+            sessionAnchors = {
+                lastReferencedOrderId: originalSessionState.lastOrderId,
+                lastReferencedShipmentId: originalSessionState.lastReferencedShipmentId,
+                lastReferencedQuoteId: originalSessionState.lastReferencedQuoteId,
+                lastReferencedCustomerId: originalSessionState.lastReferencedCustomerId,
+                previousIntent: (originalSessionState.currentIntent as Intent) || null,
+                lastToolUsed: originalSessionState.lastToolUsed,
+            };
+        }
+
+        const intentResult = resolveContextualIntent(messageText, sessionAnchors);
+
+        structuredLogger.info('whatsapp_orchestrator_step', { step: 'iniciando_persist_message_bot', tenantId, messageSid, requestId, conversationId: conversation.id });
+        await messageService.processInbound({
+            tenantId,
+            conversationId: conversation.id,
+            messageSid,
+            fromPhone: fromE164,
+            toPhone,
+            message: messageText,
+            intent: intentResult.intent,
+            intentConfidence: intentResult.confidence > 0 ? intentResult.confidence : null,
+            rawPayload: JSON.stringify({ MessageSid: messageSid, AccountSid: accountSid, intent: intentResult.intent, confidence: intentResult.confidence }),
+            metadata: { MessageSid: messageSid, AccountSid: accountSid, contactId: identity?.contactId ?? null, customerId: identity?.customerId ?? null, organizationId: identity?.organizationId ?? null, unidentified: !identity },
+            customerId: identity?.customerId ?? undefined,
+            organizationId: identity?.organizationId ?? undefined,
+            contactId: identity?.contactId ?? undefined
+        });
+
+        if (!await stillAllowed()) return { type: 'ACK_ONLY' };
+        await publishIdentity();
+
+        // Attribution Extraction
         let attributionTokenStr: string | null = null;
         let utmSourceStr: string | null = null;
         let utmMediumStr: string | null = null;
@@ -239,29 +293,11 @@ export const whatsappInboundOrchestrator = {
             }
         }
 
-        // 4. NLP Intent Context & Resolution
-        const originalSessionState = await getSessionState(tenantId, fromHash);
         let sessionState = originalSessionState;
         if (!sessionState) {
+            if (!await stillAllowed()) return { type: 'ACK_ONLY' };
             sessionState = await createSessionState(tenantId, fromHash);
         }
-
-        let sessionAnchors: SessionAnchors | null = null;
-        let autoResponsesCount = 0;
-
-        if (originalSessionState) {
-            autoResponsesCount = originalSessionState.autoResponsesCount;
-            sessionAnchors = {
-                lastReferencedOrderId: originalSessionState.lastOrderId,
-                lastReferencedShipmentId: originalSessionState.lastReferencedShipmentId,
-                lastReferencedQuoteId: originalSessionState.lastReferencedQuoteId,
-                lastReferencedCustomerId: originalSessionState.lastReferencedCustomerId,
-                previousIntent: (originalSessionState.currentIntent as Intent) || null,
-                lastToolUsed: originalSessionState.lastToolUsed,
-            };
-        }
-
-        const intentResult = resolveContextualIntent(messageText, sessionAnchors);
 
         const currentAttribution = hasNewAttribution ? {
             utmSource: utmSourceStr,
@@ -278,6 +314,7 @@ export const whatsappInboundOrchestrator = {
         void funnelRepository.saveEvent({
             tenantId,
             phoneNumber: fromE164,
+            identity,
             sessionId: sessionState.id,
             stage: FunnelStage.FLOW_STARTED,
             attribution: currentAttribution
@@ -287,6 +324,7 @@ export const whatsappInboundOrchestrator = {
             void funnelRepository.saveEvent({
                 tenantId,
                 phoneNumber: fromE164,
+                identity,
                 sessionId: sessionState.id,
                 stage: FunnelStage.INTENT_DETECTED,
                 attribution: currentAttribution
@@ -299,23 +337,6 @@ export const whatsappInboundOrchestrator = {
             intent: intentResult.intent,
             confidence: intentResult.confidence,
             hasSessionContext: Boolean(sessionState)
-        });
-
-        structuredLogger.info('whatsapp_orchestrator_step', { step: 'iniciando_persist_message_bot', tenantId, messageSid, requestId, conversationId: conversation.id });
-        await messageService.processInbound({
-            tenantId,
-            conversationId: conversation.id,
-            messageSid,
-            fromPhone: fromE164,
-            toPhone,
-            message: messageText,
-            intent: intentResult.intent,
-            intentConfidence: intentResult.confidence > 0 ? intentResult.confidence : null,
-            rawPayload: JSON.stringify({ MessageSid: messageSid, AccountSid: accountSid, intent: intentResult.intent, confidence: intentResult.confidence }),
-            metadata: { MessageSid: messageSid, AccountSid: accountSid, contactId: identity?.contactId ?? null, customerId: identity?.customerId ?? null, organizationId: identity?.organizationId ?? null, unidentified: !identity },
-            customerId: identity?.customerId ?? undefined,
-            organizationId: identity?.organizationId ?? undefined,
-            contactId: identity?.contactId ?? undefined
         });
 
         structuredLogger.info('whatsapp_orchestrator_message_persisted', {
@@ -336,6 +357,7 @@ export const whatsappInboundOrchestrator = {
             void funnelRepository.saveEvent({
                 tenantId,
                 phoneNumber: fromE164,
+                identity,
                 sessionId: sessionState.id,
                 stage: FunnelStage.CEP_PROVIDED,
                 attribution: currentAttribution
@@ -346,6 +368,7 @@ export const whatsappInboundOrchestrator = {
             void funnelRepository.saveEvent({
                 tenantId,
                 phoneNumber: fromE164,
+                identity,
                 sessionId: sessionState.id,
                 stage: FunnelStage.QUANTITY_PROVIDED,
                 attribution: currentAttribution
@@ -387,6 +410,7 @@ export const whatsappInboundOrchestrator = {
             const primaryProduct = products[0] ?? null;
 
             if (primaryProduct) {
+                if (!await stillAllowed()) return { type: 'ACK_ONLY' };
                 await publishOperationalEvent({
                     tenantId, eventType: 'product_detected', eventDomain: 'OPERATIONS',
                     customerId: identity?.customerId ?? null, sessionId: fromHash, entityId: conversation.id,
@@ -414,11 +438,13 @@ export const whatsappInboundOrchestrator = {
                     void funnelRepository.saveEvent({
                         tenantId,
                         phoneNumber: fromE164,
+                        identity,
                         sessionId: sessionState.id,
                         stage: FunnelStage.FREIGHT_QUOTED,
                         attribution: currentAttribution
                     });
 
+                    if (!await stillAllowed()) return { type: 'ACK_ONLY' };
                     await publishOperationalEvent({
                         tenantId, eventType: 'freight_quoted', eventDomain: 'OPERATIONS',
                         customerId: identity?.customerId ?? null, sessionId: fromHash, entityId: conversation.id,
@@ -429,6 +455,7 @@ export const whatsappInboundOrchestrator = {
                     void funnelRepository.saveEvent({
                         tenantId,
                         phoneNumber: fromE164,
+                        identity,
                         sessionId: sessionState.id,
                         stage: FunnelStage.FLOW_ABORTED,
                         attribution: currentAttribution
@@ -436,6 +463,7 @@ export const whatsappInboundOrchestrator = {
                 }
             }
 
+            if (!await stillAllowed()) return { type: 'ACK_ONLY' };
             const suggestionId = await suggestionService.generateSuggestion(tenantId, fromHash, {
                 conversationId: conversation.id,
                 intent: resolveSuggestionIntent(intentResult.intent, products.length === 1, freightQuoted),
@@ -444,6 +472,7 @@ export const whatsappInboundOrchestrator = {
                 confidence: Math.max(intentResult.confidence, products.length > 0 ? 0.85 : 0.7),
             });
 
+            if (!await stillAllowed()) return { type: 'ACK_ONLY' };
             await publishOperationalEvent({
                 tenantId, eventType: 'suggestion_created', eventDomain: 'OPERATIONS',
                 customerId: identity?.customerId ?? null, sessionId: fromHash, entityId: conversation.id,
@@ -454,6 +483,7 @@ export const whatsappInboundOrchestrator = {
                 void funnelRepository.saveEvent({
                     tenantId,
                     phoneNumber: fromE164,
+                    identity,
                     sessionId: sessionState.id,
                     stage: FunnelStage.ASKED_CEP,
                     attribution: currentAttribution
@@ -551,6 +581,7 @@ export const whatsappInboundOrchestrator = {
 
         // Since we explicitly call createSessionState early if not found,
         // by this point the session always exists in DB. Update it.
+        if (!await stillAllowed()) return { type: 'ACK_ONLY' };
         await updateSessionState(tenantId, fromHash, updateParams);
 
         // --- 8.5 Frank Dev Autonomous Handling ---

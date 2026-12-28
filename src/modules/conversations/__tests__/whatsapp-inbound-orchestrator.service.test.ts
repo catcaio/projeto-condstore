@@ -51,7 +51,7 @@ vi.mock('@/infra/attribution/token-parser', () => ({
 }));
 
 vi.mock('@/modules/customers/identity-resolver/identity-resolver.service', () => ({
-    resolveCustomerByPhone: vi.fn()
+    withIdentityLock: async (_tenant: string, work: (tx: unknown) => Promise<unknown>) => work({})
 }));
 
 vi.mock('@/modules/customers/customer-resolution.service', () => ({
@@ -177,6 +177,29 @@ describe('WhatsApp Inbound Orchestrator', () => {
         expect(catalogService.searchProductsByName).not.toHaveBeenCalled();
         expect(mockResolveIntent).not.toHaveBeenCalled();
         expect(mockResolveContextualIntent).not.toHaveBeenCalled();
+    });
+
+    it('does not start session, acquisition, funnel or suggestions when persistence detects revocation', async () => {
+        const { messageService } = await import('@/modules/conversations/application/orchestration/message.service');
+        const { funnelRepository } = await import('@/modules/funnel/funnel.repository');
+        const { createSessionState, updateSessionState, getSessionState } = await import('@/modules/frank/session.repository');
+        const { publishOperationalEvent } = await import('@/lib/events/operational-event-bus');
+        vi.mocked(getSessionState).mockResolvedValueOnce(null);
+        vi.mocked(messageService.processInbound).mockRejectedValueOnce(new Error('INBOUND_CONSENT_CHANGED'));
+        await expect(whatsappInboundOrchestrator.process(defaultPayload)).rejects.toThrow('INBOUND_CONSENT_CHANGED');
+        for (const write of [funnelRepository.saveEvent, createSessionState, updateSessionState,
+            publishOperationalEvent, suggestionService.generateSuggestion]) expect.soft(write).not.toHaveBeenCalled();
+    });
+
+    it('stops before side effects when consent changes immediately after message persistence', async () => {
+        const { funnelRepository } = await import('@/modules/funnel/funnel.repository');
+        const { createSessionState, updateSessionState } = await import('@/modules/frank/session.repository');
+        const { publishOperationalEvent } = await import('@/lib/events/operational-event-bus');
+        vi.mocked(endUserConsentRepository.getConsent)
+            .mockResolvedValueOnce({ consentGiven: true } as never).mockResolvedValueOnce(null);
+        expect(await whatsappInboundOrchestrator.process(defaultPayload)).toEqual({ type: 'ACK_ONLY' });
+        for (const write of [funnelRepository.saveEvent, createSessionState, updateSessionState,
+            publishOperationalEvent, suggestionService.generateSuggestion]) expect(write).not.toHaveBeenCalled();
     });
 
     it('Should abort AI processing when operator_active', async () => {

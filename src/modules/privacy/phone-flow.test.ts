@@ -70,11 +70,11 @@ it('keeps CRM, open conversation, messages, funnel and consent aligned across co
         expect(one.id).toBe(two.id);
         await messageRepository.saveInboundMessage({ tenantId: tenant, messageSid: tenant, fromPhone: number,
             body: 'synthetic', rawPayload: '{}', direction: 'inbound', intent: 'unknown' });
-        await funnelRepository.saveEvent({ tenantId: tenant, phoneNumber: '1130000000', sessionId: hash, stage: FunnelStage.FLOW_STARTED });
         await endUserConsentRepository.recordOptIn(tenant, hash, 'test', {
             phone: number, contactId: first.contactId, receivedAt: Date.now(), isNew: true,
         });
         expect((await endUserConsentRepository.getConsent(tenant, hash))?.consentGiven).toBe(true);
+        await funnelRepository.saveEvent({ tenantId: tenant, phoneNumber: '1130000000', sessionId: hash, stage: FunnelStage.FLOW_STARTED });
         for (const table of [customerContacts, conversations, messages, freightFunnelEvents, endUserConsents]) {
             expect(rows(table).filter(r => r.tenantId === tenant)).toEqual([expect.objectContaining({ phoneHash: hash })]);
         }
@@ -143,9 +143,11 @@ it('checks revocation under lock before renewal and preserves prior audit entrie
     rows(customerContacts).push({ id: 'c', tenantId: 'a', phoneHash: keys.hash, phoneEncrypted: encryptString(number) });
     rows(endUserConsents).push(original);
     rows(userConsentsLog).push(event);
-    const accept = (receivedAt: number, contactId = 'c') =>
+    const accept = (verifiedDecisionAt: number | undefined, contactId = 'c') =>
         endUserConsentRepository.recordOptIn('a', keys.hash, 'whatsapp_frank',
-            { phone: number, contactId, receivedAt, isNew: false });
+            { phone: number, contactId, receivedAt: 4000, verifiedDecisionAt, isNew: false });
+    expect(await accept(undefined)).toBe(false);
+    expect(await accept(4001)).toBe(false);
     expect(await accept(1999)).toBe(false);
     expect(await accept(2999)).toBe(false);
     expect(await accept(3000, 'changed')).toBe(false);
