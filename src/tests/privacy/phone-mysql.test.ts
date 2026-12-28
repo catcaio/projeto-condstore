@@ -225,3 +225,34 @@ it.runIf(!!target)('recovers the committed operation after process loss and a pa
     expect(new Set(targets)).toEqual(new Set(ids));
     expect(await query('select 1 from user_consents_log where tenant_id=?',[t])).toHaveLength(1);
 });
+
+it.runIf(!!target)('holds session, suggestion and operational writes behind an in-flight revocation', async () => {
+    const { createSessionState, updateSessionState } = await import('@/modules/frank/session.repository');
+    const { suggestionRepository } = await import('@/modules/frank/suggestions/suggestion.repository');
+    const { publishOperationalEvent } = await import('@/lib/events/operational-event-bus');
+    const { customerResolutionService } = await import('@/modules/customers/customer-resolution.service');
+    const t = randomUUID();
+    const phone = phoneKeys('1130000000', t);
+    await query("insert into tenants(id,name,twilio_number) values(?,'fixture',?)",[t,t.slice(0,20)]);
+    const identity = await customerResolutionService.resolveOrCreateCustomer(t,phone.e164);
+    expect(await consent.recordOptIn(t,phone.hash,'fixture',{
+        ...identity,phone:phone.e164,receivedAt:Date.now(),
+    })).toBe(true);
+    const write = (label: string) => Promise.allSettled([
+        updateSessionState(t,phone.hash,{currentIntent:label}),
+        suggestionRepository.create({tenantId:t,sessionId:phone.hash,conversationId:randomUUID(),suggestedResponse:label}),
+        publishOperationalEvent({tenantId:t,sessionId:phone.hash,eventType:'customer_matched_to_conversation',eventDomain:'OPERATIONS'}),
+    ]);
+    await createSessionState(t, phone.hash);
+    expect((await write('initial')).every(r => r.status === 'fulfilled')).toBe(true);
+    let late: ReturnType<typeof write> | undefined;
+    await db.transaction(async tx => {
+        await consent.revokeIdentities(t,[phone.hash],'fixture',tx);
+        late = write('late');
+        await new Promise(resolve => setTimeout(resolve,100));
+    });
+    await late;
+    expect.soft(await query('select current_intent from frank_session_state where tenant_id=?',[t])).toMatchObject([{current_intent:'initial'}]);
+    expect.soft(await query('select 1 from frank_suggestions where tenant_id=?',[t])).toHaveLength(1);
+    expect(await query('select 1 from operational_events where tenant_id=?',[t])).toHaveLength(1);
+});

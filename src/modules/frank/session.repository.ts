@@ -1,3 +1,4 @@
+import { phoneSessionWrite } from '@/infra/repositories/phone-session-write';
 /**
  * Frank Session Repository.
  *
@@ -90,53 +91,55 @@ export async function createSessionState(
     tenantId: string,
     sessionId: string,
     params?: UpdateSessionParams,
+    aliases?: string[],
 ): Promise<SessionState> {
-    const db = await getDb();
-    const id = randomUUID();
+    return phoneSessionWrite(tenantId, sessionId, aliases, async db => {
+        const id = randomUUID();
 
-    await db.insert(frankSessionState).values({
-        id,
-        tenantId,
-        sessionId,
-        customerId: params?.customerId ?? null,
-        organizationId: params?.organizationId ?? null,
-        currentIntent: params?.currentIntent ?? null,
-        currentStep: params?.currentStep ?? null,
-        lastSimulationId: params?.lastSimulationId ?? null,
-        lastOrderId: params?.lastOrderId ?? null,
-        lastReferencedShipmentId: params?.lastReferencedShipmentId ?? null,
-        lastReferencedQuoteId: params?.lastReferencedQuoteId ?? null,
-        lastReferencedCustomerId: params?.lastReferencedCustomerId ?? null,
-        lastToolUsed: params?.lastToolUsed ?? null,
-        autoResponsesCount: params?.autoResponsesCount ?? 0,
-        lastAutoResponseAt: params?.lastAutoResponseAt ?? null,
-        attributionToken: params?.attributionToken ?? null,
-        utmSource: params?.utmSource ?? null,
-        utmMedium: params?.utmMedium ?? null,
-        utmCampaign: params?.utmCampaign ?? null,
-        contextJson: params?.contextJson ?? null,
-    }).onDuplicateKeyUpdate({
-        set: {
-            updatedAt: new Date(),
-            ...(params?.attributionToken !== undefined ? { attributionToken: params.attributionToken } : {}),
-            ...(params?.utmSource !== undefined ? { utmSource: params.utmSource } : {}),
-            ...(params?.utmMedium !== undefined ? { utmMedium: params.utmMedium } : {}),
-            ...(params?.utmCampaign !== undefined ? { utmCampaign: params.utmCampaign } : {}),
-        }
+        await db.insert(frankSessionState).values({
+            id,
+            tenantId,
+            sessionId,
+            customerId: params?.customerId ?? null,
+            organizationId: params?.organizationId ?? null,
+            currentIntent: params?.currentIntent ?? null,
+            currentStep: params?.currentStep ?? null,
+            lastSimulationId: params?.lastSimulationId ?? null,
+            lastOrderId: params?.lastOrderId ?? null,
+            lastReferencedShipmentId: params?.lastReferencedShipmentId ?? null,
+            lastReferencedQuoteId: params?.lastReferencedQuoteId ?? null,
+            lastReferencedCustomerId: params?.lastReferencedCustomerId ?? null,
+            lastToolUsed: params?.lastToolUsed ?? null,
+            autoResponsesCount: params?.autoResponsesCount ?? 0,
+            lastAutoResponseAt: params?.lastAutoResponseAt ?? null,
+            attributionToken: params?.attributionToken ?? null,
+            utmSource: params?.utmSource ?? null,
+            utmMedium: params?.utmMedium ?? null,
+            utmCampaign: params?.utmCampaign ?? null,
+            contextJson: params?.contextJson ?? null,
+        }).onDuplicateKeyUpdate({
+            set: {
+                updatedAt: new Date(),
+                ...(params?.attributionToken !== undefined ? { attributionToken: params.attributionToken } : {}),
+                ...(params?.utmSource !== undefined ? { utmSource: params.utmSource } : {}),
+                ...(params?.utmMedium !== undefined ? { utmMedium: params.utmMedium } : {}),
+                ...(params?.utmCampaign !== undefined ? { utmCampaign: params.utmCampaign } : {}),
+            }
+        });
+
+        logger.info('frank_session_created_or_updated', { tenantId, sessionId, id });
+
+        // Return the newly created state
+        const created = await db.select()
+            .from(frankSessionState)
+            .where(and(
+                eq(frankSessionState.tenantId, tenantId),
+                eq(frankSessionState.sessionId, sessionId)
+            ))
+            .limit(1);
+
+        return created[0] as SessionState;
     });
-
-    logger.info('frank_session_created_or_updated', { tenantId, sessionId, id });
-
-    // Return the newly created state
-    const created = await db.select()
-        .from(frankSessionState)
-        .where(and(
-            eq(frankSessionState.tenantId, tenantId),
-            eq(frankSessionState.sessionId, sessionId)
-        ))
-        .limit(1);
-
-    return created[0] as SessionState;
 }
 
 /**
@@ -146,39 +149,40 @@ export async function updateSessionState(
     tenantId: string,
     sessionId: string,
     params: UpdateSessionParams,
+    aliases?: string[],
 ): Promise<void> {
-    const db = await getDb();
+    return phoneSessionWrite(tenantId, sessionId, aliases, async db => {
+        // Build update object - only include defined fields
+        const updateData: Record<string, unknown> = {};
+        if (params.customerId !== undefined) updateData.customerId = params.customerId;
+        if (params.organizationId !== undefined) updateData.organizationId = params.organizationId;
+        if (params.currentIntent !== undefined) updateData.currentIntent = params.currentIntent;
+        if (params.currentStep !== undefined) updateData.currentStep = params.currentStep;
+        if (params.lastSimulationId !== undefined) updateData.lastSimulationId = params.lastSimulationId;
+        if (params.lastOrderId !== undefined) updateData.lastOrderId = params.lastOrderId;
+        if (params.lastReferencedShipmentId !== undefined) updateData.lastReferencedShipmentId = params.lastReferencedShipmentId;
+        if (params.lastReferencedQuoteId !== undefined) updateData.lastReferencedQuoteId = params.lastReferencedQuoteId;
+        if (params.lastReferencedCustomerId !== undefined) updateData.lastReferencedCustomerId = params.lastReferencedCustomerId;
+        if (params.lastToolUsed !== undefined) updateData.lastToolUsed = params.lastToolUsed;
+        if (params.autoResponsesCount !== undefined) updateData.autoResponsesCount = params.autoResponsesCount;
+        if (params.lastAutoResponseAt !== undefined) updateData.lastAutoResponseAt = params.lastAutoResponseAt;
+        if (params.attributionToken !== undefined) updateData.attributionToken = params.attributionToken;
+        if (params.utmSource !== undefined) updateData.utmSource = params.utmSource;
+        if (params.utmMedium !== undefined) updateData.utmMedium = params.utmMedium;
+        if (params.utmCampaign !== undefined) updateData.utmCampaign = params.utmCampaign;
+        if (params.contextJson !== undefined) updateData.contextJson = params.contextJson;
 
-    // Build update object - only include defined fields
-    const updateData: Record<string, unknown> = {};
-    if (params.customerId !== undefined) updateData.customerId = params.customerId;
-    if (params.organizationId !== undefined) updateData.organizationId = params.organizationId;
-    if (params.currentIntent !== undefined) updateData.currentIntent = params.currentIntent;
-    if (params.currentStep !== undefined) updateData.currentStep = params.currentStep;
-    if (params.lastSimulationId !== undefined) updateData.lastSimulationId = params.lastSimulationId;
-    if (params.lastOrderId !== undefined) updateData.lastOrderId = params.lastOrderId;
-    if (params.lastReferencedShipmentId !== undefined) updateData.lastReferencedShipmentId = params.lastReferencedShipmentId;
-    if (params.lastReferencedQuoteId !== undefined) updateData.lastReferencedQuoteId = params.lastReferencedQuoteId;
-    if (params.lastReferencedCustomerId !== undefined) updateData.lastReferencedCustomerId = params.lastReferencedCustomerId;
-    if (params.lastToolUsed !== undefined) updateData.lastToolUsed = params.lastToolUsed;
-    if (params.autoResponsesCount !== undefined) updateData.autoResponsesCount = params.autoResponsesCount;
-    if (params.lastAutoResponseAt !== undefined) updateData.lastAutoResponseAt = params.lastAutoResponseAt;
-    if (params.attributionToken !== undefined) updateData.attributionToken = params.attributionToken;
-    if (params.utmSource !== undefined) updateData.utmSource = params.utmSource;
-    if (params.utmMedium !== undefined) updateData.utmMedium = params.utmMedium;
-    if (params.utmCampaign !== undefined) updateData.utmCampaign = params.utmCampaign;
-    if (params.contextJson !== undefined) updateData.contextJson = params.contextJson;
+        if (Object.keys(updateData).length === 0) return;
 
-    if (Object.keys(updateData).length === 0) return;
+        await db.update(frankSessionState)
+            .set(updateData)
+            .where(and(
+                eq(frankSessionState.tenantId, tenantId),
+                eq(frankSessionState.sessionId, sessionId),
+            ));
 
-    await db.update(frankSessionState)
-        .set(updateData)
-        .where(and(
-            eq(frankSessionState.tenantId, tenantId),
-            eq(frankSessionState.sessionId, sessionId),
-        ));
-
-    logger.info('frank_session_updated', { tenantId, sessionId, fields: Object.keys(updateData) });
+        logger.info('frank_session_updated', { tenantId, sessionId, fields: Object.keys(updateData) });
+    });
 }
 
 /**

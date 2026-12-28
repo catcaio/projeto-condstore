@@ -157,6 +157,7 @@ export const whatsappInboundOrchestrator = {
         if (!identity) return { type: 'ACK_ONLY' };
         structuredLogger.info('whatsapp_orchestrator_step', { step: 'customer_resolvido', tenantId, messageSid, requestId, customerId: identity.customerId });
 
+        const aliases = [...keys.contact, ...keys.message];
         const stillAllowed = async () => (await endUserConsentRepository.getConsent(
             tenantId, fromHash, [...keys.contact, ...keys.message],
         ))?.consentGiven === true;
@@ -169,7 +170,7 @@ export const whatsappInboundOrchestrator = {
                     tenantId, eventType: 'new_lead_captured', eventDomain: 'ACQUISITION',
                     customerId: identity.customerId, sessionId: fromHash,
                     payload: { contactId: identity.contactId, organizationId: identity.organizationId, customerId: identity.customerId, source: 'whatsapp' },
-                });
+                }, aliases);
             } else {
                 structuredLogger.info('customer_matched_to_conversation', {
                     tenantId, phoneHash: fromHash, contactId: identity.contactId, organizationId: identity.organizationId, customerId: identity.customerId, eventType: 'customer_matched_to_conversation',
@@ -178,7 +179,7 @@ export const whatsappInboundOrchestrator = {
                     tenantId, eventType: 'customer_matched_to_conversation', eventDomain: 'OPERATIONS',
                     customerId: identity.customerId, sessionId: fromHash,
                     payload: { contactId: identity.contactId, organizationId: identity.organizationId, customerId: identity.customerId },
-                });
+                }, aliases);
             }
         };
 
@@ -296,7 +297,7 @@ export const whatsappInboundOrchestrator = {
         let sessionState = originalSessionState;
         if (!sessionState) {
             if (!await stillAllowed()) return { type: 'ACK_ONLY' };
-            sessionState = await createSessionState(tenantId, fromHash);
+            sessionState = await createSessionState(tenantId, fromHash, undefined, aliases);
         }
 
         const currentAttribution = hasNewAttribution ? {
@@ -415,7 +416,7 @@ export const whatsappInboundOrchestrator = {
                     tenantId, eventType: 'product_detected', eventDomain: 'OPERATIONS',
                     customerId: identity?.customerId ?? null, sessionId: fromHash, entityId: conversation.id,
                     payload: { productId: primaryProduct.productId, matches: products.length, query: productQuery },
-                });
+                }, aliases);
             }
 
             let suggestedResponse = products.length === 1
@@ -449,7 +450,7 @@ export const whatsappInboundOrchestrator = {
                         tenantId, eventType: 'freight_quoted', eventDomain: 'OPERATIONS',
                         customerId: identity?.customerId ?? null, sessionId: fromHash, entityId: conversation.id,
                         payload: { conversationId: conversation.id, productId: primaryProduct.productId, quantity, destinationZip, freightPrice: freightQuote.freightPrice, estimatedDays: freightQuote.estimatedDays, carrier: freightQuote.carrier },
-                    });
+                    }, aliases);
                 } catch (error) {
                     logger.warn('whatsapp_freight_simulation_failed', { requestId, tenantId, destinationZip, error: error instanceof Error ? error.message : String(error) });
                     void funnelRepository.saveEvent({
@@ -470,14 +471,14 @@ export const whatsappInboundOrchestrator = {
                 entities: { ...entityResult.entities, productQuery, productId: primaryProduct?.productId ?? null, destinationZip, quantity },
                 suggestedResponse,
                 confidence: Math.max(intentResult.confidence, products.length > 0 ? 0.85 : 0.7),
-            });
+            }, aliases);
 
             if (!await stillAllowed()) return { type: 'ACK_ONLY' };
             await publishOperationalEvent({
                 tenantId, eventType: 'suggestion_created', eventDomain: 'OPERATIONS',
                 customerId: identity?.customerId ?? null, sessionId: fromHash, entityId: conversation.id,
                 payload: { conversationId: conversation.id, suggestionId, supervised: true, productMatches: products.length },
-            });
+            }, aliases);
 
             if (!destinationZip) {
                 void funnelRepository.saveEvent({
@@ -582,7 +583,7 @@ export const whatsappInboundOrchestrator = {
         // Since we explicitly call createSessionState early if not found,
         // by this point the session always exists in DB. Update it.
         if (!await stillAllowed()) return { type: 'ACK_ONLY' };
-        await updateSessionState(tenantId, fromHash, updateParams);
+        await updateSessionState(tenantId, fromHash, updateParams, aliases);
 
         // --- 8.5 Frank Dev Autonomous Handling ---
         // Strictly isolated to development and tenant 'tenant-lojacond-dev' with opt-in
@@ -650,7 +651,7 @@ export const whatsappInboundOrchestrator = {
                             await updateSessionState(tenantId, fromHash, {
                                 autoResponsesCount: autoResponsesCount + 1,
                                 lastAutoResponseAt: new Date(),
-                            });
+                            }, aliases);
                         } catch (persistErr) {
                             structuredLogger.warn('whatsapp_session_counter_persist_failed', {
                                 tenantId,

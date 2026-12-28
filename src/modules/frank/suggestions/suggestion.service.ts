@@ -10,7 +10,7 @@ import { logger } from '@/infra/logger';
 import { operationalAuditService } from '@/modules/audit/operational-audit.service';
 
 export class SuggestionService {
-    async generateSuggestion(tenantId: string, sessionId: string, dto: CreateSuggestionDTO): Promise<string> {
+    async generateSuggestion(tenantId: string, sessionId: string, dto: CreateSuggestionDTO, aliases?: string[]): Promise<string> {
         const id = await suggestionRepository.create({
             tenantId,
             conversationId: dto.conversationId,
@@ -23,7 +23,7 @@ export class SuggestionService {
             status: 'generated',
             approvedBy: null,
             approvedAt: null,
-        });
+        }, aliases);
 
         const evtPayload = {
             suggestionId: id,
@@ -34,7 +34,7 @@ export class SuggestionService {
         };
 
         logger.info('frank_suggestion_generated', evtPayload);
-        emitSuggestionGenerated(tenantId, evtPayload);
+        emitSuggestionGenerated(tenantId, evtPayload, aliases);
 
         return id;
     }
