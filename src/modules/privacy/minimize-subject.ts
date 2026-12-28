@@ -1,10 +1,11 @@
+import { retireCopies } from './derived-records';
 import { retireSessions } from '@/infra/repositories/phone-session-write';
 import { and, eq, inArray, or, ne, sql } from 'drizzle-orm';
 import {
     conversationAssignments, conversationMessages, conversations, customerContacts, customers,
     crmNotes, crmTasks, endUserConsents, frankConversationMemory, frankEvents, frankIntentTraining,
     frankSessionState, frankSuggestions, incomingMessages, messages, operationalEvents, organizations,
-    orders, simulations, userConsentsLog, ecosystemEvents, operationalAuditLogs,
+    orders, simulations, shipments, userConsentsLog, ecosystemEvents, operationalAuditLogs,
 } from '@/drizzle/schema';
 import { decryptString } from '@/infra/pii/crypto';
 import { phoneKeys } from '@/infra/pii/phone';
@@ -62,6 +63,7 @@ export async function subjectPlan(tx: PrivacyTx, tenant: string, hash: string, c
     return { aliases, sessions, async apply() {
         // Stage immutable vector IDs first. Failure anywhere here rolls back that batch too.
         await retireSessions(tx, tenant, sessions);
+        await retireCopies(tx, tenant, 'contact', [contactId]);
         await tx.delete(frankEvents).where(and(eq(frankEvents.tenantId, tenant), inArray(frankEvents.sessionId, sessions)));
         await tx.delete(incomingMessages).where(and(eq(incomingMessages.tenantId, tenant), inArray(incomingMessages.sessionId, sessions)));
         await tx.delete(frankConversationMemory).where(and(eq(frankConversationMemory.tenantId, tenant), inArray(frankConversationMemory.sessionId, sessions)));
@@ -77,7 +79,25 @@ export async function subjectPlan(tx: PrivacyTx, tenant: string, hash: string, c
         if (ids.length) {
             const transcript = and(eq(conversationMessages.tenantId, tenant), inArray(conversationMessages.conversationId, ids));
             const messageIds = (await tx.select({ id: conversationMessages.id }).from(conversationMessages).where(transcript)).map(m => m.id);
+            const notes = await tx.select({ id: crmNotes.id }).from(crmNotes).where(and(
+                eq(crmNotes.tenantId, tenant), eq(crmNotes.customerId, customerId), inArray(crmNotes.conversationId, ids)));
             await retireSessions(tx, tenant, messageIds);
+            await retireCopies(tx, tenant, 'conversation', ids);
+            await retireCopies(tx, tenant, 'message', messageIds);
+            await retireCopies(tx, tenant, 'note', notes.map(n => n.id));
+            // Only copies of transactions directly linked to these threads are in scope.
+            const purchases = await tx.select({ id: orders.id }).from(orders).where(and(
+                eq(orders.tenantId, tenant), eq(orders.customerId, customerId), inArray(orders.conversationId, ids)));
+            const orderIds = purchases.map(row => row.id);
+            await retireCopies(tx, tenant, 'order', orderIds);
+            if (orderIds.length) {
+                const deliveries = await tx.select({ id: shipments.id }).from(shipments).where(and(
+                    eq(shipments.tenantId, tenant), inArray(shipments.orderId, orderIds)));
+                await retireCopies(tx, tenant, 'shipment', deliveries.map(row => row.id));
+            }
+            const quotes = await tx.select({ id: simulations.id }).from(simulations).where(and(
+                eq(simulations.tenantId, tenant), eq(simulations.customerId, customerId), inArray(simulations.conversationId, ids)));
+            await retireCopies(tx, tenant, 'quote', quotes.map(row => row.id));
             await tx.update(ecosystemEvents).set({ payloadJson: null, entityId: null }).where(and(
                 eq(ecosystemEvents.tenantId, tenant), or(
                     and(eq(ecosystemEvents.entityType, 'conversation'), inArray(ecosystemEvents.entityId, ids)),
@@ -104,6 +124,7 @@ export async function subjectPlan(tx: PrivacyTx, tenant: string, hash: string, c
         const accounts = await tx.select({ id: customers.id }).from(customers).where(and(
             eq(customers.tenantId, tenant), eq(customers.organizationId, organizationId))).limit(2);
         if (!others.length && accounts.length === 1) {
+            await retireCopies(tx, tenant, 'customer', [customerId]);
             await tx.update(organizations).set({ legalName: '[removido]' }).where(and(
                 eq(organizations.tenantId, tenant), eq(organizations.id, organizationId),
                 eq(organizations.cnpjHash, 'pending:' + organizationId), eq(organizations.legalName, contact.name)));

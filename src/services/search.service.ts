@@ -1,3 +1,5 @@
+import { projectionKey } from '@/modules/privacy/derived-records';
+import { phoneSessionWrite } from '@/infra/repositories/phone-session-write';
 import { randomUUID } from 'crypto';
 import { getDb } from '@/infra/db';
 import { searchIndex } from '@/drizzle/schema';
@@ -6,7 +8,7 @@ import { eq, and, or, like, desc, sql } from 'drizzle-orm';
 
 // --- Types ---
 
-export type SearchEntityType = 'customer' | 'order' | 'conversation' | 'quote' | 'shipment' | 'note';
+export type SearchEntityType = 'customer' | 'order' | 'conversation' | 'quote' | 'shipment' | 'note' | 'message' | 'contact';
 
 export interface SearchResult {
     id: string;
@@ -35,11 +37,10 @@ export const searchService = {
         email?: string;
         metadata?: Record<string, unknown>;
     }): Promise<void> {
-        const db = await getDb();
         const id = randomUUID();
 
         try {
-            await db
+            await phoneSessionWrite(params.tenantId, projectionKey(params.entityType, params.entityId), undefined, async db => db
                 .insert(searchIndex)
                 .values({
                     id,
@@ -61,7 +62,7 @@ export const searchService = {
                         metadataJson: params.metadata ?? null,
                         updatedAt: new Date(),
                     },
-                });
+                }));
         } catch (err) {
             logger.error('search_index_entity_failed', err as Error, {
                 entityType: params.entityType,
@@ -122,7 +123,7 @@ export const searchService = {
                 metadata: r.metadataJson as Record<string, unknown> | null,
             }));
         } catch (err) {
-            logger.error('search_entities_failed', err as Error, { query: params.query });
+            logger.error('search_entities_failed', err as Error, { tenantId: params.tenantId });
             return [];
         }
     },

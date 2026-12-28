@@ -10,7 +10,7 @@ import { whatsappInboundOrchestrator } from '@/modules/conversations/application
 vi.mock('@/infra/db', () => ({ getDb: async () => db }));
 vi.mock('@/infra/redis.client', () => ({ redisClient: { isAvailable: () => false } }));
 vi.mock('@/infra/repositories/inbound-message-dedup.repository', () => ({
-    inboundMessageDedupRepository: { tryAcquire: async () => true },
+    inboundMessageDedupRepository: { tryAcquire: vi.fn(async () => true) },
 }));
 vi.mock('@/lib/events/operational-event-bus', () => ({ publishOperationalEvent: vi.fn() }));
 vi.mock('@/modules/conversations/application/orchestration/conversation.service', () => ({
@@ -137,6 +137,9 @@ describe.runIf(!!target)('WhatsApp renewal via POST', () => {
 });
 
 let adminTenant = '';
+vi.mock('@/infra/auth/guards', () => ({
+    requireSession: async () => ({ ok: true, session: { tenantId: adminTenant } }),
+}));
 vi.mock('@/infra/auth/tenant-route-guard', () => ({
     requireAdminSession: async () => ({ ok: true, tenantId: adminTenant }),
     requireSessionTenantMatch: async () => ({ ok: true, sessionUser: { role: 'admin' } }),
@@ -271,4 +274,104 @@ it.runIf(!!target)('aborts inconsistent commercial scope and retires expired cha
     expect(await a.query("select 1 from queue_jobs where tenant_id=? and status='awaiting_consent'")).toHaveLength(0);
     expect(await a.query('select 1 from user_consents_log where tenant_id=?')).toHaveLength(2);
     expect(await a.query('select 1 from orders where tenant_id=?')).toHaveLength(1);
+});
+
+it.runIf(!!target)('removes typed search copies, fences delayed upserts and preserves unrelated tenants and orders', async () => {
+    const { searchService: search } = await import('@/services/search.service');
+    const a = await subject();
+    const [{ id: conversation }] = await a.query('select id from conversations where tenant_id=?');
+    const [{ id: note }] = await a.query('select id from crm_notes where tenant_id=?');
+    const [{ id: message }] = await a.query('select id from conversation_messages where tenant_id=?');
+    const [{ id: order }] = await a.query('select id from orders where tenant_id=?');
+    const isolated = randomUUID();
+    const { notificationsService } = await import('@/services/notifications.service');
+    const notify = () => notificationsService.createNotification({ tenantId: a.tenant, userId: isolated,
+        type:'new_message',entityType:'conversation',entityId:conversation,payload:{body:'synthetic'} });
+    await notify();
+    const write = (entityType: 'note'|'conversation'|'order'|'message'|'customer', entityId: string, tenantId = a.tenant) =>
+        search.indexEntity({ tenantId, entityType, entityId, title:'synthetic', body:'synthetic',
+            email:'synthetic', phone:'synthetic', metadata:{ copy:'synthetic' } });
+    const { GET } = await import('@/app/api/search/route');
+    const { NextRequest } = await import('next/server');
+    const lookup = async (tenantId = a.tenant) => {
+        adminTenant = tenantId;
+        const response = await GET(new NextRequest('https://fixture.invalid/api/search?q=synthetic'));
+        expect(response.status).toBe(200);
+        return (await response.json()).results;
+    };
+    const populate = () => Promise.all([write('conversation',conversation), write('note',note), write('message',message),
+        write('order',order),write('customer',a.c.customer_id)]);
+    await populate();
+    await write('note',note,isolated);
+    await write('note',conversation);
+    expect(await lookup()).toHaveLength(6);
+    removePoints.mockResolvedValue({ body: { result: { status: 'completed' } } });
+    let release!: () => void;
+    const late = new Promise<void>(resolve => { release = resolve; }).then(populate);
+    expect((await a.purge()).status).toBe(200);
+    expect.soft(await lookup()).toHaveLength(1);
+    await expect(notify()).rejects.toThrow('SESSION_RETIRED');
+    expect(await notificationsService.getUserNotifications({tenantId:a.tenant,userId:isolated})).toHaveLength(0);
+    await customerResolutionService.resolveOrCreateCustomer(a.tenant,a.keys.e164);
+    await a.query("update user_consents_log set timestamp='2020-01-01' where tenant_id=?");
+    await a.send(await a.challenge());
+    expect(await a.granted()).toBe(true);
+    release();
+    await late;
+    expect(await lookup()).toMatchObject([{entityType:'note',entityId:conversation}]);
+    expect(await lookup(isolated)).toHaveLength(1);
+    expect(await a.query('select id from orders where tenant_id=?')).toEqual([{id:order}]);
+    await write('conversation',randomUUID());
+    expect(await lookup()).toHaveLength(2);
+});
+
+it.runIf(!!target)('fences canonical work paused across erasure, relink and renewed consent', async () => {
+    const a = await subject();
+    const { saveMemoryEntry } = await import('@/modules/frank/memory/memory.repository');
+    const { frankEventsRepository } = await import('@/infra/repositories/frank-events.repository');
+    const { publishOperationalEvent } = await vi.importActual<typeof import('@/lib/events/operational-event-bus')>('@/lib/events/operational-event-bus');
+    const { currentPhoneWork, resumePhoneWork } = await import('@/infra/repositories/phone-work');
+    const { messageRepository } = await import('@/infra/repositories/message.repository');
+    const write = (label: string) => Promise.allSettled([
+        publishOperationalEvent({tenantId:a.tenant,sessionId:a.keys.hash,eventType:'customer_matched_to_conversation',
+            eventDomain:'OPERATIONS',payload:{label}}),
+        messageRepository.saveInboundMessage({tenantId:a.tenant,fromPhone:a.keys.e164,messageSid:label+randomUUID(),body:label,rawPayload:'{}'},true),
+        saveMemoryEntry({tenantId:a.tenant,sessionId:a.keys.hash,role:'user',message:label}),
+        frankEventsRepository.insertEvent({tenantId:a.tenant,sessionId:a.keys.hash,kind:'ai.chat',
+            payloadJson:{label},provider:'fixture',model:'fixture',latencyMs:0,tokensPrompt:0,tokensCompletion:0,
+            ragUsed:false,ragChunks:0,ragLatencyMs:0}),
+    ]);
+    // Pause at the first I/O boundary inside the real POST/orchestrator scope.
+    const { inboundMessageDedupRepository } = await import('@/infra/repositories/inbound-message-dedup.repository');
+    const entry = (work: () => Promise<unknown>) => {
+        vi.mocked(inboundMessageDedupRepository.tryAcquire).mockImplementationOnce(async () => {
+            await work();
+            return false;
+        });
+        return a.send('synthetic');
+    };
+    await a.send(await a.challenge());
+    expect(await a.granted()).toBe(true);
+    let release!: () => void;
+    let ready!: () => void;
+    const started = new Promise<void>(resolve => { ready = resolve; });
+    const paused = new Promise<void>(resolve => { release = resolve; });
+    let origin: string | undefined;
+    const late = entry(async () => { origin = currentPhoneWork()?.epoch; ready(); await paused; return write('old'); });
+    await Promise.race([started, late.then(() => { throw Error('missing ingress barrier'); })]);
+    removePoints.mockResolvedValue({ body: { result: { status: 'completed' } } });
+    expect((await a.purge()).status).toBe(200);
+    await customerResolutionService.resolveOrCreateCustomer(a.tenant,a.keys.e164);
+    await a.query("update user_consents_log set timestamp='2020-01-01' where tenant_id=?");
+    await a.send(await a.challenge());
+    expect(await a.granted()).toBe(true);
+    release();
+    await late;
+    await write('unbound');
+    await resumePhoneWork(a.tenant,a.keys.hash,origin,() => write('queued'));
+    await entry(() => write('new'));
+    expect.soft(await a.query("select payload from operational_events where tenant_id=? and session_id is not null")).toEqual([{payload:{label:'new'}}]);
+    expect.soft(await a.query('select message_sid from messages where tenant_id=?')).toEqual([{message_sid:expect.stringMatching(/^new/)}]);
+    expect.soft(await a.query('select message from frank_conversation_memory where tenant_id=?')).toEqual([{message:'new'}]);
+    expect(await a.query('select payload_json from frank_events where tenant_id=?')).toEqual([{payload_json:{label:'new'}}]);
 });

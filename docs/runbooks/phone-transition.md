@@ -104,3 +104,23 @@ Após negativa auditada e com vínculo único verificável, envie “Aceito” n
 A reindexação de chat está suspensa, inclusive no modo padrão ou misto. Selecione exclusivamente documentos quando aplicável. Antes da transição, interrompa agendamentos e drene processos e requisições anteriores. Uma versão antiga em execução pode continuar gravando. Mesmo no rollback mantenha a suspensão em todas as entradas.
 
 A limpeza vetorial continua parcial. Lotes concluídos já descartaram seus IDs e a presença do evento em SQL não prova elegibilidade. Para reabrir, reconcilie o histórico, defina a guarda dos marcadores de exclusão por evento e tenant e valide a ordenação entre gravações e exclusões no destino, inclusive após perda de confirmação. Uma consulta antes do envio não protege contra uma gravação em trânsito. Os marcadores por sessão protegem as escritas SQL cobertas. Não fornecem elegibilidade histórica por evento nem ordenação no destino externo.
+
+### Trabalho anterior ao novo aceite
+
+O ingresso do WhatsApp captura o tenant, a chave canônica e uma impressão dos IDs de negativas, incluindo aliases. Uma nova negativa altera essa impressão mesmo no mesmo segundo. O novo aceite não restaura a impressão anterior. Na mesma cadeia assíncrona, a gravação compara a origem com o histórico dentro da transação. Em fila canônica o produtor grava a impressão no envelope interno e o consumidor recupera a origem. Não preencher a origem de trabalhos antigos com o estado atual. Após negativa, escritas canônicas sem origem suficiente ficam bloqueadas. Não ativar o worker autônomo para ensaiar o fluxo.
+
+Antes de habilitar escritores, drenar também promessas pendentes e filas de versões anteriores. Manter os IDs mínimos de negativa e os marcadores de aposentadoria. A garantia começa na captura da origem no ingresso, não cobre uma entrega externa ainda desconhecida ou uma chamada externa já em trânsito. Se o histórico estiver incompleto, interromper o processo e reconciliar antes de aceitar trabalho novo.
+
+### Busca e cópias derivadas
+
+| Origem | Tratamento da projeção local |
+|---|---|
+| Contato, conversa, mensagem e nota vinculada | Remove resultados de busca e notificações pelo tenant, tipo e ID. O marcador impede a reinserção tardia. IDs iguais em tipos diferentes permanecem independentes. |
+| Cliente único e organização exclusiva | Retira a projeção do cliente. Se houver outros vínculos, manter para revisão individual. |
+| Pedido e simulação vinculados ao cliente e à conversa, remessa vinculada ao pedido | Retira apenas as cópias derivadas identificadas. Os documentos de origem permanecem. A busca e as notificações deixam de exibir esses IDs, inclusive em tentativas posteriores de atualização. Para reabrir a projeção seria necessário reconstruir campos permitidos a partir da origem atual com versionamento e revisão de titularidade. |
+| Memória e eventos Frank, sessão, sugestões, espelho de transporte, funil e eventos operacionais | Validar gravações antigas, sem origem e novas após revogação e reaceite. As referências opacas antigas continuam aposentadas. |
+| Agregados de frete por faixa e região, métricas, eventos sem referência tipada, tarefas livres e caches | Não inferir titular por semelhança de texto, CEP ou nome. Revisar identificadores residuais e cópias sem vínculo. A tarefa genérica de sincronização de busca é um esqueleto e não reconstrói o índice. |
+
+Em MySQL descartável, use os testes de barreira e de busca em `consent-renewal-mysql.test.ts`. Confira a consulta GET antes e depois, gravações atrasadas, outro tenant, colisão entre tipos e criação de IDs novos. Para operações concluídas em versões anteriores, reconciliar cópias preexistentes separadamente. Repetir a chave do lote não amplia retroativamente o escopo.
+
+Os marcadores SQL não ordenam operações remotas. A reindexação vetorial de chat permanece indisponível, inclusive nas seleções mistas. Isso impede reconstruir e atualizar a busca vetorial de chat. Antes de considerar a retomada, demonstrar em ambiente isolado a elegibilidade por evento desde o histórico inicial e a rejeição de gravações anteriores à exclusão no próprio destino, inclusive após perda de confirmação. Não há garantia de eliminação em serviços externos.
