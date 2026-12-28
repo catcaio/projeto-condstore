@@ -375,3 +375,57 @@ it.runIf(!!target)('fences canonical work paused across erasure, relink and rene
     expect.soft(await a.query('select message from frank_conversation_memory where tenant_id=?')).toEqual([{message:'new'}]);
     expect(await a.query('select payload_json from frank_events where tenant_id=?')).toEqual([{payload_json:{label:'new'}}]);
 });
+
+it.runIf(!!target)('keeps only previously indexed live commercial references searchable after minimization', async () => {
+    const { searchService } = await import('@/services/search.service');
+    const { GET } = await import('@/app/api/search/route');
+    const { NextRequest } = await import('next/server');
+    const a = await subject();
+    const [{ id: order, conversation_id: thread }] = await a.query('select id, conversation_id from orders where tenant_id=?');
+    const shipment = randomUUID(), quote = randomUUID(), hidden = randomUUID(), removed = randomUUID();
+    const legacy = 'synthetic-' + randomUUID().slice(0, 16);
+    await pool.query("insert into shipments(id,tenant_id,order_id,carrier,service) values(?,?,?,'synthetic','synthetic')",
+        [shipment,a.tenant,order]);
+    await pool.query("insert into simulations(id,tenant_id,customer_id,conversation_id,cep,weight,quantity) values(?,?,?,?,'00000000',1,1)",
+        [quote,a.tenant,a.c.customer_id,thread]);
+    for (const id of [hidden,removed,legacy]) {
+        await pool.query('insert into orders(id,tenant_id,customer_id,conversation_id,deleted_at) values(?,?,?,?,?)',
+            [id,a.tenant,a.c.customer_id,thread,id===removed ? new Date() : null]);
+    }
+    const indexed = [['order',order,'Pedido'],['shipment',shipment,'Remessa'],['quote',quote,'Cotação'],
+        ['customer',a.c.customer_id,'Cliente']] as const;
+    const index = (entityType: 'order'|'shipment'|'quote'|'customer', entityId: string) =>
+        searchService.indexEntity({tenantId:a.tenant,entityType,entityId,title:'synthetic',body:'synthetic',
+            email:'synthetic',phone:'synthetic',metadata:{label:'synthetic'}});
+    const lookup = async (query:string) => {
+        const response = await GET(new NextRequest('https://fixture.invalid/api/search?q='+encodeURIComponent(query)));
+        expect(response.status).toBe(200);
+        return (await response.json()).results;
+    };
+    for (const [type,id] of indexed) await index(type,id);
+    await index('order',removed);
+    await index('order',legacy);
+    expect(await lookup(order)).toHaveLength(1);
+    removePoints.mockResolvedValue({ body:{ result:{ status:'completed' } } });
+    expect((await a.purge()).status).toBe(200);
+    expect(await lookup('synthetic')).toEqual([]);
+    expect(await lookup(removed)).toEqual([]);
+    expect(await lookup(hidden)).toEqual([]);
+    await customerResolutionService.resolveOrCreateCustomer(a.tenant,a.keys.e164);
+    await a.query("update user_consents_log set timestamp='2020-01-01' where tenant_id=?");
+    await a.send(await a.challenge());
+    expect(await a.granted()).toBe(true);
+    expect((await a.purge()).status).toBe(200);
+    for (const [type,id,label] of indexed) {
+        const safe = {entityType:type,entityId:id,title:label+' '+id,phone:null,email:null,body:null,metadata:null};
+        expect.soft(await lookup(id)).toMatchObject([safe]);
+        await index(type,id);
+        expect.soft(await lookup(label)).toMatchObject([safe]);
+    }
+    adminTenant = randomUUID();
+    expect(await lookup(order)).toEqual([]);
+    adminTenant = a.tenant;
+    await a.query('update orders set deleted_at=now() where tenant_id=?');
+    expect(await lookup(order)).toEqual([]);
+    expect(await lookup(shipment)).toEqual([]);
+});

@@ -116,10 +116,14 @@ Antes de habilitar escritores, drenar também promessas pendentes e filas de ver
 | Origem | Tratamento da projeção local |
 |---|---|
 | Contato, conversa, mensagem e nota vinculada | Remove resultados de busca e notificações pelo tenant, tipo e ID. O marcador impede a reinserção tardia. IDs iguais em tipos diferentes permanecem independentes. |
-| Cliente único e organização exclusiva | Retira a projeção do cliente. Se houver outros vínculos, manter para revisão individual. |
-| Pedido e simulação vinculados ao cliente e à conversa, remessa vinculada ao pedido | Retira apenas as cópias derivadas identificadas. Os documentos de origem permanecem. A busca e as notificações deixam de exibir esses IDs, inclusive em tentativas posteriores de atualização. Para reabrir a projeção seria necessário reconstruir campos permitidos a partir da origem atual com versionamento e revisão de titularidade. |
+| Cliente único e organização exclusiva | Mantém somente referência mínima se já indexada. Se houver outros vínculos, encaminhar para revisão individual. |
+| Pedido e simulação vinculados ao cliente e à conversa, remessa vinculada ao pedido | Mantém somente referências mínimas já indexadas e remove notificações. Os documentos comerciais permanecem. |
 | Memória e eventos Frank, sessão, sugestões, espelho de transporte, funil e eventos operacionais | Validar gravações antigas, sem origem e novas após revogação e reaceite. As referências opacas antigas continuam aposentadas. |
 | Agregados de frete por faixa e região, métricas, eventos sem referência tipada, tarefas livres e caches | Não inferir titular por semelhança de texto, CEP ou nome. Revisar identificadores residuais e cópias sem vínculo. A tarefa genérica de sincronização de busca é um esqueleto e não reconstrói o índice. |
+
+A referência mínima exibe o tipo e o UUID do registro. O identificador permanece pseudônimo e requer controle de acesso. O corpo, o telefone, o e-mail e os metadados ficam nulos. A consulta confirma a presença da fonte no tenant antes da paginação e oculta pedidos e remessas com exclusão lógica, inclusive remessas cujo pedido foi excluído. Pesquise por UUID ou por “Cliente”, “Pedido”, “Cotação” ou “Remessa”. Buscas pelo conteúdo descartado deixam de localizar essas referências. O marcador continua bloqueando a reposição de campos por gravações tardias, mesmo depois de novo aceite.
+
+Não gerar entrada para registro sem índice prévio, identificador legado sem formato UUID ou cópia já removida em outra versão. Não reconstruir o índice com exportações antigas. No ensaio, conferir também uma transação nunca indexada, isolamento por tenant, repetição após novo aceite e exclusão lógica posterior.
 
 Em MySQL descartável, use os testes de barreira e de busca em `consent-renewal-mysql.test.ts`. Confira a consulta GET antes e depois, gravações atrasadas, outro tenant, colisão entre tipos e criação de IDs novos. Para operações concluídas em versões anteriores, reconciliar cópias preexistentes separadamente. Repetir a chave do lote não amplia retroativamente o escopo.
 

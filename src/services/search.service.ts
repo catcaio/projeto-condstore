@@ -1,10 +1,10 @@
-import { projectionKey } from '@/modules/privacy/derived-records';
+import { projectionKey, referenceLabels } from '@/modules/privacy/derived-records';
 import { phoneSessionWrite } from '@/infra/repositories/phone-session-write';
 import { randomUUID } from 'crypto';
 import { getDb } from '@/infra/db';
-import { searchIndex } from '@/drizzle/schema';
+import { customers, orders, searchIndex, shipments, simulations } from '@/drizzle/schema';
 import { logger } from '@/infra/logger';
-import { eq, and, or, like, desc, sql } from 'drizzle-orm';
+import { eq, and, or, like, desc, sql, exists, isNull, not } from 'drizzle-orm';
 
 // --- Types ---
 
@@ -91,6 +91,24 @@ export const searchService = {
         if (params.entityType) {
             conditions.push(eq(searchIndex.entityType, params.entityType));
         }
+
+        // A minimal reference is visible only while its source remains live in this tenant.
+        // Filter before pagination, without pulling source fields into the result.
+        const minimal = (type: string) => and(eq(searchIndex.entityType, type),
+            eq(searchIndex.title, sql`concat(${referenceLabels.get(type)}, ' ', ${searchIndex.entityId})`))!;
+        const liveOrder = and(eq(orders.tenantId, params.tenantId), isNull(orders.deletedAt));
+        conditions.push(
+            or(not(minimal('customer')), exists(db.select({ id: customers.id }).from(customers)
+                .where(and(eq(customers.tenantId, params.tenantId), eq(customers.id, searchIndex.entityId)))))!,
+            or(not(minimal('quote')), exists(db.select({ id: simulations.id }).from(simulations)
+                .where(and(eq(simulations.tenantId, params.tenantId), eq(simulations.id, searchIndex.entityId)))))!,
+            or(not(minimal('order')), exists(db.select({ id: orders.id }).from(orders)
+                .where(and(liveOrder, eq(orders.id, searchIndex.entityId)))))!,
+            or(not(minimal('shipment')), exists(db.select({ id: shipments.id }).from(shipments)
+                .innerJoin(orders, and(liveOrder, eq(orders.id, shipments.orderId)))
+                .where(and(eq(shipments.tenantId, params.tenantId), isNull(shipments.deletedAt),
+                    eq(shipments.id, searchIndex.entityId)))))!,
+        );
 
         // Search across title, body, phone, email, entityId
         conditions.push(
