@@ -1,3 +1,4 @@
+import { phoneSessionWrite } from '@/infra/repositories/phone-session-write';
 import { randomUUID } from 'crypto';
 import { and, eq, gte } from 'drizzle-orm';
 import { frankEvents } from '../../drizzle/schema';
@@ -86,7 +87,7 @@ export class FrankEventsRepository {
       const ragChunks = Number.isFinite(input.ragChunks) ? Math.max(0, Math.trunc(input.ragChunks)) : 0;
       const ragLatencyMs = Number.isFinite(input.ragLatencyMs) ? Math.max(0, Math.trunc(input.ragLatencyMs)) : 0;
 
-      await db.insert(frankEvents).values({
+      await phoneSessionWrite(input.tenantId, input.sessionId, undefined, async writer => writer.insert(frankEvents).values({
         id: randomUUID(),
         tenantId: input.tenantId,
         sessionId: input.sessionId ?? null,
@@ -101,7 +102,7 @@ export class FrankEventsRepository {
         ragUsed: input.ragUsed ? 1 : 0,
         ragChunks,
         ragLatencyMs,
-      });
+      }));
     } catch (error) {
       logger.warn('Failed to persist frank event', {
         tenantId: input.tenantId,

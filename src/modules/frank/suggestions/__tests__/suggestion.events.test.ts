@@ -27,6 +27,18 @@ describe('Suggestion Events Typing', () => {
         }));
     });
 
+    it('passes consent aliases separately from the event payload', () => {
+        const payload = {
+            suggestionId: 's2', sessionId: 'v1:fixture', conversationId: 'conv2',
+            intent: 'greeting', confidence: 0.99,
+        };
+        emitSuggestionGenerated('t1', payload, ['legacy']);
+        const [event, aliases] = vi.mocked(publishOperationalEvent).mock.calls.at(-1)!;
+        expect(aliases).toEqual(['legacy']);
+        expect(event.payload).toEqual(payload);
+        expect(JSON.stringify(event)).not.toContain('legacy');
+    });
+
     it('should emit suggestion approved', () => {
         emitSuggestionApproved('t1', {
             suggestionId: 's1',

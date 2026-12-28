@@ -67,6 +67,10 @@ vi.mock('@/infra/logger', () => ({
 
 vi.mock('@/infra/db', () => ({
     getDb: vi.fn().mockResolvedValue({
+        transaction: (work: (tx: unknown) => Promise<unknown>) => work({
+            select: () => ({ from: () => ({ where: () => ({ for: async () => [] }) }) }),
+            insert: () => ({ values: mockInsertValues }),
+        }),
         select: mockSelect,
         insert: vi.fn().mockReturnValue({ values: mockInsertValues }),
         update: vi.fn().mockReturnValue({ set: mockSetFn }),

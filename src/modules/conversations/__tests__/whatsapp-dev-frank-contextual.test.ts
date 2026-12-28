@@ -8,6 +8,10 @@ import { messageService } from '@/modules/conversations/application/orchestratio
 import { whatsappOutboundService } from '@/modules/conversations/application/outbound/whatsapp-outbound.service';
 import * as frankOrchestrator from '@/modules/frank/whatsapp-orchestrator';
 
+vi.mock('@/infra/db', () => ({ getDb: async () => ({
+    select: () => ({ from: () => ({ where: async () => [] }) }),
+}) }));
+
 vi.mock('@/infra/repositories/inbound-message-dedup.repository', () => ({
     inboundMessageDedupRepository: { tryAcquire: vi.fn().mockResolvedValue(true) }
 }));

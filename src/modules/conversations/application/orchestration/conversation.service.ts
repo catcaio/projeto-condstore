@@ -20,7 +20,7 @@ export const conversationService = {
         tenantId: string,
         phoneHash: string,
         phoneEncrypted: string,
-        identity?: { customerId?: string | null; organizationId?: string | null },
+        identity?: { contactId?: string | null; customerId?: string | null; organizationId?: string | null },
     ): Promise<ConversationRecord> {
         return conversationRepository.findOrCreateConversationByPhone(tenantId, phoneHash, phoneEncrypted, identity);
     },

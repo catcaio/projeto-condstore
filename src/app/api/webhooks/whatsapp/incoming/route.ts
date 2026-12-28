@@ -15,7 +15,7 @@ import { twilioProvider } from '@/providers/twilio.provider';
 import { tenantRepository } from '@/infra/repositories/tenant.repository';
 import { whatsappInboundOrchestrator } from '@/modules/conversations/server';
 import { normalizePhone, toWhatsAppPhone } from '@/lib/phone/normalize-phone';
-import { phoneHash } from '@/lib/phone';
+import { hashPhoneForTenant } from '@/infra/pii/phone';
 import { rateLimiter, hashRateLimitKeyForLog } from '@/infra/security/rate-limiter';
 
 function twimlOk(message: string, requestId?: string): NextResponse {
@@ -111,7 +111,7 @@ export async function POST(request: Request) {
             return finish(twimlOk('Número inválido.', requestId));
         }
 
-        const hashedPhone = phoneHash(fromChannelAddress);
+        const hashedPhone = hashPhoneForTenant(fromE164, tenant.id.toString()).hash;
 
         // --- 1.5 Rate Limiting ---
         // Motivo Técnico: Aplicamos o Rate Limit AQUI (após o tenant database resolution

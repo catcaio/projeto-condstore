@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, afterAll } from 'vitest';
 import { randomUUID } from 'crypto';
 import { eq, and } from 'drizzle-orm';
 import {
@@ -221,6 +221,22 @@ describe('FrankExecutionCasService (in-memory)', () => {
             service.transitionStep({ tenantId: tenantA, stepId, expectedVersion: 1, status: 'RUNNING' })
         ).rejects.toBeInstanceOf(InvalidTransitionError);
     });
+});
+
+// Never fall back to the application DATABASE_URL for write tests.
+vi.mock('@/infra/db', async () => {
+    const { createPool } = await import('mysql2/promise');
+    const { drizzle } = await import('drizzle-orm/mysql2');
+    const url = process.env.TEST_DATABASE_URL;
+    if (!url) return { getDb: () => { throw new Error('TEST_DATABASE_URL required'); } };
+    const target = new URL(url);
+    if (target.hostname !== '127.0.0.1' || target.pathname !== '/cas_test') {
+        throw new Error('CAS tests require the disposable local cas_test database');
+    }
+    const pool = createPool(url);
+    const db = drizzle(pool, { mode: 'default' });
+    afterAll(async () => { await pool.end(); });
+    return { getDb: async () => db };
 });
 
 const drizzleDescribe = process.env.TEST_DATABASE_URL ? describe : describe.skip;

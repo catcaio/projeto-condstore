@@ -4,8 +4,14 @@ import { funnelRepository, FunnelStage } from '../funnel.repository';
 import { freightFunnelEvents } from '../../../drizzle/schema';
 import { redisClient } from '../../../infra/redis.client';
 
-// Mock dependencies
+vi.mock('@/infra/repositories/end-user-consent.repository', () => ({
+    endUserConsentRepository: { getConsent: async () => ({ consentGiven: true }) },
+}));
+vi.mock('@/modules/customers/identity-resolver/identity-resolver.service', () => ({
+    resolveCustomerByPhone: async () => ({ contactId: 'contact', customerId: 'customer', organizationId: 'org' }),
+}));
 const mockDb = {
+    transaction: (work: (tx: unknown) => Promise<unknown>) => work(mockDb),
     insert: vi.fn(),
     values: vi.fn(),
     onDuplicateKeyUpdate: vi.fn(),
@@ -55,12 +61,22 @@ describe('FunnelRepository', () => {
             tenantId: input.tenantId,
             stage: input.stage,
             phoneNumber: '[redacted]',
-            phoneHash: expect.stringMatching(/^[a-f0-9]{64}$/),
+            phoneHash: expect.stringMatching(/^v1:[a-f0-9]{60}$/),
             phoneEncrypted: expect.stringMatching(/^v1:/),
             sessionId: input.sessionId,
         }));
         expect(mockDb.onDuplicateKeyUpdate).toHaveBeenCalled();
         expect(redisClient.del).toHaveBeenCalledWith('cockpit:metrics:funnel:tenant-123');
+    });
+
+    it('skips events if the organization changed after message processing', async () => {
+        await funnelRepository.saveEvent({
+            tenantId: 'tenant', phoneNumber: '1130000000', sessionId: 'session',
+            stage: FunnelStage.FLOW_STARTED,
+            identity: { contactId: 'contact', customerId: 'customer', organizationId: 'old' },
+        });
+        expect(mockDb.insert).not.toHaveBeenCalled();
+        expect(redisClient.del).not.toHaveBeenCalled();
     });
 
     it('should not throw if database operation fails', async () => {

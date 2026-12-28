@@ -1,11 +1,13 @@
+import { checkTransportWork } from './phone-work';
+import { endUserConsentRepository } from './end-user-consent.repository';
 import { getDb } from '../db';
-import { eq, desc, and, sql } from 'drizzle-orm';
+import { eq, desc, and, sql, inArray } from 'drizzle-orm';
 import { messages, type NewMessageRecord } from '../../drizzle/schema';
 import { logger } from '../logger';
 import { ErrorCode, InfrastructureError } from '../errors';
 import { redisClient } from '../redis.client';
 import { encryptString, decryptString, isEncryptedString } from '../pii/crypto';
-import { hashPhoneForTenant } from '../pii/phone';
+import { hashPhoneForTenant, phoneKeys } from '../pii/phone';
 import { planEnforcementService } from '@/modules/finops';
 import { getStartOfDayInMetricsTimezone } from '@/modules/metrics/timezone';
 
@@ -43,7 +45,7 @@ function resolveStoredBody(row: { body: string; bodyEncrypted?: string | null },
 
 async function queryLastMessagesByPhoneHash(
     tenantId: string,
-    hashedPhone: string,
+    hashedPhone: string[],
     limit: number,
 ) {
     const db = await getDb();
@@ -57,7 +59,7 @@ async function queryLastMessagesByPhoneHash(
             createdAt: messages.createdAt,
         })
         .from(messages)
-        .where(and(eq(messages.tenantId, tenantId), eq(messages.phoneHash, hashedPhone)))
+        .where(and(eq(messages.tenantId, tenantId), inArray(messages.phoneHash, hashedPhone)))
         .orderBy(desc(messages.createdAt))
         .limit(limit);
 }
@@ -68,7 +70,7 @@ export class MessageRepository {
      * If the messageSid already exists, the insert is silently skipped (no error).
      * REQUIRES tenant_id - will not work without it.
      */
-    async saveInboundMessage(record: Omit<NewMessageRecord, 'fromPhoneHash' | 'phoneHash' | 'phoneEncrypted' | 'toPhone'> & { fromPhone: string, toPhone?: string | null }): Promise<void> {
+    async saveInboundMessage(record: Omit<NewMessageRecord, 'fromPhoneHash' | 'phoneHash' | 'phoneEncrypted' | 'toPhone'> & { fromPhone: string, toPhone?: string | null }, requireConsent = false): Promise<void> {
         // Enforce tenant_id requirement
         if (!record.tenantId) {
             throw new InfrastructureError(
@@ -99,7 +101,25 @@ export class MessageRepository {
             };
 
             // Idempotency via unique constraint (messageSid is PK)
-            await db.insert(messages).values(recordToPersist);
+            if (requireConsent) {
+                // A purge can commit between the operational timeline and this best-effort mirror.
+                const keys = phoneKeys(e164, record.tenantId);
+                const written = await db.transaction(async tx => {
+                    const decision = await endUserConsentRepository.getConsent(record.tenantId, hash,
+                        [...keys.contact, ...keys.message], tx, true);
+                    if (!decision?.consentGiven) return false;
+                    await tx.insert(messages).values(recordToPersist);
+                    return true;
+                }, { isolationLevel: 'serializable' });
+                if (!written) return;
+            } else {
+                const written = await db.transaction(async tx => {
+                    if (!await checkTransportWork(tx, record.tenantId, record.fromPhone)) return false;
+                    await tx.insert(messages).values(recordToPersist);
+                    return true;
+                }, { isolationLevel: 'serializable' });
+                if (!written) return;
+            }
 
             if (redisClient.isAvailable()) {
                 await redisClient.del(`cockpit:metrics:${record.tenantId}`);
@@ -196,7 +216,7 @@ export class MessageRepository {
                 createdAt: unknown;
             }> = [];
             try {
-                const hashedPhone = hashPhoneForTenant(phoneNumber, tenantId).hash;
+                const hashedPhone = phoneKeys(phoneNumber, tenantId).message;
                 rows = await queryLastMessagesByPhoneHash(tenantId, hashedPhone, limit);
             } catch (hashError) {
                 logger.warn('getLastMessages phone hash generation failed', {

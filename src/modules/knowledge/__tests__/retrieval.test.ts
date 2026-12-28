@@ -1,3 +1,4 @@
+import { LocalCosineVectorStore } from '../vector/local-cosine-adapter';
 import { describe, it, expect, vi } from 'vitest';
 import { RetrievalService } from '../retrieval.service';
 import { buildGroundedAnswer } from '../answer-builder';
@@ -45,14 +46,16 @@ describe('Knowledge Retrieval & Identity', () => {
         expect(true).toBe(true);
     });
 
-    it.skip('should calculate proper cosine similarity', () => {
-        const rs = new RetrievalService();
-        // same vector
-        expect((rs as any).cosineSimilarity([1, 0, 0], [1, 0, 0])).toBeCloseTo(1);
-        // orthogonal
-        expect((rs as any).cosineSimilarity([1, 0, 0], [0, 1, 0])).toBeCloseTo(0);
-        // opposite
-        expect((rs as any).cosineSimilarity([1, 0, 0], [-1, 0, 0])).toBeCloseTo(-1);
+    it('scores identical, orthogonal and opposite vectors through local search', async () => {
+        mockDb.where.mockResolvedValueOnce([
+            { id: 'opposite', embedding: [-1, 0, 0] },
+            { id: 'same', embedding: [1, 0, 0] },
+            { id: 'orthogonal', embedding: [0, 1, 0] },
+        ]);
+        const results = await new LocalCosineVectorStore().search('tenant-a', [1, 0, 0], 3, -1);
+        expect(results.map(({ id, score }) => [id, score])).toEqual([
+            ['same', 1], ['orthogonal', 0], ['opposite', -1],
+        ]);
     });
 
     it('should block weak answers based on threshold', async () => {

@@ -1,3 +1,4 @@
+import { phoneSessionWrite } from '@/infra/repositories/phone-session-write';
 import { getDb } from '@/infra/db';
 import { frankIntentTraining, type NewFrankIntentTrainingRecord, type FrankIntentTrainingRecord } from '@/drizzle/schema';
 import { eq, and, desc } from 'drizzle-orm';
@@ -5,13 +6,12 @@ import { randomUUID } from 'crypto';
 
 export class IntentRepository {
     async create(data: Omit<NewFrankIntentTrainingRecord, 'id' | 'createdAt'>): Promise<string> {
-        const db = await getDb();
         const id = randomUUID();
 
-        await db.insert(frankIntentTraining).values({
+        await phoneSessionWrite(data.tenantId, data.conversationId ?? data.messageId, undefined, async db => db.insert(frankIntentTraining).values({
             id,
             ...data,
-        });
+        }));
 
         return id;
     }

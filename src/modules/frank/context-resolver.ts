@@ -9,8 +9,8 @@
 
 import { getDb } from '@/infra/db';
 import { messages, freightSimulations } from '@/drizzle/schema';
-import { eq, and, desc } from 'drizzle-orm';
-import { normalizeAndHash } from '@/lib/phone';
+import { eq, and, desc, inArray } from 'drizzle-orm';
+import { phoneKeys } from '@/infra/pii/phone';
 import { logger } from '@/infra/logger';
 import { getSessionState, createSessionState, type SessionState } from './session.repository';
 
@@ -59,7 +59,7 @@ export async function resolveConversationContext(
     tenantId: string,
     phone: string,
 ): Promise<ConversationContext> {
-    const { hash: phoneHash, normalized } = normalizeAndHash(phone);
+    const { hash: phoneHash, e164: normalized, message } = phoneKeys(phone, tenantId);
     const db = await getDb();
 
     // 1. Check if returning customer (has previous messages)
@@ -74,7 +74,7 @@ export async function resolveConversationContext(
             .from(messages)
             .where(and(
                 eq(messages.tenantId, tenantId),
-                eq(messages.phoneHash, phoneHash),
+                inArray(messages.phoneHash, message),
             ))
             .orderBy(desc(messages.createdAt))
             .limit(5);

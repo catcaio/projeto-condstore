@@ -1,3 +1,4 @@
+import { phoneSessionWrite } from '@/infra/repositories/phone-session-write';
 import { getDb } from '@/infra/db';
 import { frankConversationMemory, type NewFrankConversationMemoryRecord } from '@/drizzle/schema';
 import { eq, and, desc } from 'drizzle-orm';
@@ -11,7 +12,6 @@ export async function saveMemoryEntry(data: {
     intent?: string | null;
     entities?: Record<string, unknown> | null;
 }): Promise<string> {
-    const db = await getDb();
     const id = randomUUID();
 
     const record: NewFrankConversationMemoryRecord = {
@@ -24,7 +24,7 @@ export async function saveMemoryEntry(data: {
         entities: data.entities ?? null,
     };
 
-    await db.insert(frankConversationMemory).values(record);
+    await phoneSessionWrite(data.tenantId, data.sessionId, undefined, async db => db.insert(frankConversationMemory).values(record));
     return id;
 }
 

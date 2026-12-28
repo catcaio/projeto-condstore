@@ -1,3 +1,6 @@
+import { currentPhoneWork, resumePhoneWork } from '@/infra/repositories/phone-work';
+import { phoneKeys } from '@/infra/pii/phone';
+import { phoneSessionWrite } from '@/infra/repositories/phone-session-write';
 /**
  * Frank Async Worker.
  *
@@ -50,18 +53,21 @@ export async function processMessageBatch(): Promise<WorkerResult> {
 
     for (const msg of pending) {
         try {
-            const result = await handleIncomingMessage(
-                msg.tenantId,
-                msg.message,
-                msg.phone ?? undefined,
-            );
-
-            // Send reply via Twilio
-            if (msg.phone) {
-                await twilioProvider.sendMessage(msg.tenantId, {
-                    to: msg.phone,
-                    body: result.reply,
-                });
+            const deliver = async () => {
+                const check = () => phoneSessionWrite(msg.tenantId, msg.sessionId, undefined, async () => undefined);
+                await check();
+                const result = await handleIncomingMessage(msg.tenantId, msg.message, msg.phone ?? undefined);
+                if (msg.phone) {
+                    await check();
+                    await twilioProvider.sendMessage(msg.tenantId, { to: msg.phone, body: result.reply });
+                }
+            };
+            if (msg.sessionId.startsWith('v1:')) {
+                if (!msg.phone || phoneKeys(msg.phone, msg.tenantId).hash !== msg.sessionId) throw Error('QUEUE_IDENTITY_CHANGED');
+                const origin = (msg.twilioPayload as { phoneEpoch?: unknown } | null)?.phoneEpoch;
+                await resumePhoneWork(msg.tenantId, msg.sessionId, origin, deliver);
+            } else {
+                await deliver();
             }
 
             // Mark as processed
@@ -80,7 +86,6 @@ export async function processMessageBatch(): Promise<WorkerResult> {
             logger.info('frank_worker_message_processed', {
                 tenantId: msg.tenantId,
                 messageId: msg.id,
-                intent: result.intent,
             });
         } catch (err) {
             errors++;
@@ -111,19 +116,22 @@ export async function enqueueIncomingMessage(data: {
         return 'noop';
     }
 
-    const db = await getDb();
     const { randomUUID } = await import('crypto');
     const id = randomUUID();
 
-    await db.insert(incomingMessages).values({
+    const canonical = data.sessionId.startsWith('v1:');
+    const origin = currentPhoneWork();
+    if (canonical && (!origin || origin.tenantId !== data.tenantId || origin.hash !== data.sessionId ||
+        !data.phone || phoneKeys(data.phone, data.tenantId).hash !== data.sessionId)) throw Error('QUEUE_ORIGIN_REQUIRED');
+    await phoneSessionWrite(data.tenantId, data.sessionId, undefined, async db => db.insert(incomingMessages).values({
         id,
         tenantId: data.tenantId,
         sessionId: data.sessionId,
         message: data.message,
         phone: data.phone ?? null,
-        twilioPayload: data.twilioPayload ?? null,
+        twilioPayload: canonical ? { ...data.twilioPayload, phoneEpoch: origin!.epoch } : data.twilioPayload ?? null,
         processed: false,
-    });
+    }));
 
     logger.info('frank_worker_message_enqueued', {
         tenantId: data.tenantId,

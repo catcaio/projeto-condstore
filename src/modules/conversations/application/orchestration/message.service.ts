@@ -1,3 +1,4 @@
+import { assertNotRetired } from '@/infra/repositories/phone-session-write';
 /**
  * Message Service (Timeline Orchestrator)
  *
@@ -12,6 +13,10 @@
  * 3. Graceful degradation: A failure to write to the `messages` analytics table should NEVER
  *    interrupt the customer or the operator (Timeline Operational Priority).
  */
+import { endUserConsentRepository } from '@/infra/repositories/end-user-consent.repository';
+import { phoneKeys } from '@/infra/pii/phone';
+import { decryptString } from '@/infra/pii/crypto';
+import { resolveCustomerByPhone } from '@/modules/customers/identity-resolver/identity-resolver.service';
 import { logger } from '@/infra/logger';
 import { getDb } from '@/infra/db';
 import { eq, and, sql, desc } from 'drizzle-orm';
@@ -43,6 +48,23 @@ export const messageService = {
         const db = await getDb();
 
         const inboundMessage = await db.transaction(async (tx) => {
+            // Resolution and consent may have changed during intent processing.
+            const keys = phoneKeys(params.fromPhone, params.tenantId);
+            const decision = await endUserConsentRepository.getConsent(params.tenantId, keys.hash,
+                [...keys.contact, ...keys.message], tx, true);
+            if (!decision?.consentGiven) throw new Error('INBOUND_CONSENT_CHANGED');
+            const identity = await resolveCustomerByPhone(params.tenantId, keys.e164, tx);
+            const [thread] = await tx.select().from(conversations).where(and(
+                eq(conversations.tenantId, params.tenantId), eq(conversations.id, params.conversationId),
+            )).limit(1).for('update');
+            if (!identity || identity.contactId !== params.contactId || identity.customerId !== params.customerId ||
+                identity.organizationId !== params.organizationId || !thread ||
+                thread.customerId !== params.customerId || (thread.organizationId && thread.organizationId !== params.organizationId) ||
+                !keys.conversation.includes(thread.phoneHash) ||
+                phoneKeys(decryptString(thread.phoneEncrypted), params.tenantId).hash !== keys.hash) {
+                throw new Error('INBOUND_IDENTITY_CHANGED');
+            }
+
             // 1. Idempotency Check with pessimistic lock/strict isolation
             const [existing] = await tx.select()
                 .from(conversationMessages)
@@ -109,7 +131,7 @@ export const messageService = {
 
             const [insertedMessage] = await tx.select()
                 .from(conversationMessages)
-                .where(eq(conversationMessages.id, messageId))
+                .where(and(eq(conversationMessages.tenantId, params.tenantId), eq(conversationMessages.id, messageId)))
                 .limit(1);
 
             // Project into CRM Opportunity (Non-blocking but transactional)
@@ -122,7 +144,7 @@ export const messageService = {
             }, tx);
 
             return insertedMessage;
-        });
+        }, { isolationLevel: 'serializable' });
 
         const { messageRepository } = await import('@/infra/repositories/message.repository');
         try {
@@ -136,7 +158,7 @@ export const messageService = {
                 intent: params.intent,
                 intentConfidence: params.intentConfidence != null ? params.intentConfidence.toString() : undefined,
                 rawPayload: params.rawPayload
-            });
+            }, true);
         } catch (error) {
             logger.error('Failed to dual-write inbound message to analytics table, scheduled for future reconciliation', error as Error, {
                 messageSid: params.messageSid,
@@ -185,6 +207,7 @@ export const messageService = {
         const db = await getDb();
 
         const outboundResult = await db.transaction(async (tx) => {
+            await assertNotRetired(tx, params.tenantId, params.conversationId);
             const messageId = randomUUID();
             const advanceConversation = params.options?.advanceConversation ?? true;
 

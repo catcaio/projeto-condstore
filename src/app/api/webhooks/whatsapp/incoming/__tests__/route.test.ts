@@ -1,3 +1,4 @@
+import { hashPhoneForTenant } from '@/infra/pii/phone';
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { NextRequest } from 'next/server';
 import { POST } from '../route';
@@ -107,7 +108,10 @@ describe('WhatsApp Inbound Route', () => {
         const res = await POST(req);
         expect(res.status).toBe(200);
         expect(await res.text()).toContain('<Response></Response>');
-        expect(whatsappInboundOrchestrator.process).toHaveBeenCalled();
+        expect(whatsappInboundOrchestrator.process).toHaveBeenCalledWith(expect.objectContaining({
+            fromHash: hashPhoneForTenant('+5511999999999', 'tenant123').hash,
+            fromE164: '+5511999999999', tenantId: 'tenant123',
+        }));
     });
     
     it('should call orchestrator and return text response for AUTO_REPLY_ALLOWED policy', async () => {

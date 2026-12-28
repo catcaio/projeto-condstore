@@ -12,7 +12,8 @@
 import { structuredLogger } from '@/infra/log/logger';
 import { isValidEventDomain, type EventDomain } from './event-domains';
 import { operationalEvents } from '@/drizzle/schema';
-import { getDb } from '@/infra/db';
+import { currentPhoneWork } from '@/infra/repositories/phone-work';
+import { phoneSessionWrite } from '@/infra/repositories/phone-session-write';
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -94,23 +95,28 @@ function sanitizePayload(payload: Record<string, unknown>): Record<string, unkno
  */
 export async function publishOperationalEvent(
     input: PublishOperationalEventInput,
+    aliases?: string[],
 ): Promise<void> {
     try {
         validateInput(input);
 
-        // Notify in-memory subscribers (e.g. Frank Observer real-time telemetry)
-        for (const listener of listeners) {
-            try {
-                listener(input);
-            } catch (listenerErr) {
-                structuredLogger.warn('operational_event_listener_failed', {
-                    error: listenerErr instanceof Error ? listenerErr.message : String(listenerErr),
-                });
+        const phoneSession = !!currentPhoneWork() || input.sessionId?.startsWith('v1:');
+        const notify = () => {
+            // Notify in-memory subscribers (e.g. Frank Observer real-time telemetry)
+            for (const listener of listeners) {
+                try {
+                    listener(input);
+                } catch (listenerErr) {
+                    structuredLogger.warn('operational_event_listener_failed', {
+                        error: listenerErr instanceof Error ? listenerErr.message : String(listenerErr),
+                    });
+                }
             }
-        }
+        };
+        // Preserve immediate delivery for unrelated events. Phone events must commit first.
+        if (!phoneSession) notify();
 
-        const db = await getDb();
-        if (db) {
+        await phoneSessionWrite(input.tenantId, input.sessionId, aliases, async db => {
             const id = crypto.randomUUID();
             const safePayload = input.payload ? sanitizePayload(input.payload) : {};
 
@@ -134,7 +140,9 @@ export async function publishOperationalEvent(
                 type: input.eventType,
                 id,
             });
-        }
+        });
+
+        if (phoneSession) notify();
     } catch (err) {
         if (err instanceof OperationalEventValidationError) {
             structuredLogger.warn('operational_event_validation_error', {

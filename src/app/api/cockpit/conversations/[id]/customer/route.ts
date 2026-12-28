@@ -1,11 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAdmin } from '@/infra/auth/guards';
-import { errorResponse } from '@/infra/http/error-response';
+import { ErrorCode, errorResponse } from '@/infra/http/error-response';
 import { makeRequestId } from '@/infra/http/request-trace';
 import { logger } from '@/infra/logger';
-import { getDb } from '@/infra/db';
+import { withIdentityLock } from '@/modules/customers/identity-resolver/identity-resolver.service';
+import { decryptString, encryptString } from '@/infra/pii/crypto';
+import { phoneKeys } from '@/infra/pii/phone';
 import { conversations, organizations, customers, customerContacts } from '@/drizzle/schema';
-import { eq, and } from 'drizzle-orm';
+import { eq, and, inArray } from 'drizzle-orm';
 import { publishOperationalEvent } from '@/lib/events/operational-event-bus';
 import { v4 as uuidv4 } from 'uuid';
 
@@ -27,46 +29,44 @@ export async function POST(
         const { name } = body;
 
         if (!name || typeof name !== 'string') {
-            return errorResponse('VALIDATION_ERROR' as any, 400, requestId, 'Nome é obrigatório');
-        }
-
-        const db = await getDb();
-
-        const [conversation] = await db.select().from(conversations)
-            .where(and(eq(conversations.tenantId, tenantId), eq(conversations.id, conversationId)))
-            .limit(1);
-
-        if (!conversation) {
-            return errorResponse('NOT_FOUND' as any, 404, requestId, 'Conversation not found');
-        }
-
-        if (!conversation.phoneHash) {
-            return errorResponse('VALIDATION_ERROR' as any, 400, requestId, 'Conversa não possui telefone vinculado');
-        }
-
-        // Check if a contact already exists
-        const [existingContact] = await db.select().from(customerContacts)
-            .where(and(eq(customerContacts.tenantId, tenantId), eq(customerContacts.phoneHash, conversation.phoneHash)))
-            .limit(1);
-
-        if (existingContact) {
-            // Already identified
-            return NextResponse.json({ ok: false, message: 'Contato já existente.' }, { status: 400 });
+            return errorResponse(ErrorCode.VALIDATION_ERROR, 400, requestId, 'Nome é obrigatório');
         }
 
         const orgId = uuidv4();
         const customerId = uuidv4();
         const contactId = uuidv4();
         const now = new Date();
-        const mockCnpjHash = uuidv4().replace(/-/g, '') + uuidv4().replace(/-/g, '');
+        const conflict = () => errorResponse(ErrorCode.VALIDATION_ERROR, 409, requestId, 'Vínculo não confirmado.');
+        const blocked = await withIdentityLock(tenantId, async tx => {
+            const [conversation] = await tx.select().from(conversations)
+                .where(and(eq(conversations.tenantId, tenantId), eq(conversations.id, conversationId)))
+                .limit(1).for('update');
+            if (!conversation) {
+                return errorResponse(ErrorCode.VALIDATION_ERROR, 404, requestId, 'Conversation not found');
+            }
+            if (conversation.customerId || conversation.organizationId) return conflict();
+            let keys;
+            try {
+                keys = phoneKeys(decryptString(conversation.phoneEncrypted), tenantId);
+            } catch {
+                return conflict();
+            }
+            if (!keys.conversation.includes(conversation.phoneHash)) return conflict();
 
-        await db.transaction(async (tx) => {
+            const matches = await tx.select({ id: customerContacts.id }).from(customerContacts)
+                .where(and(eq(customerContacts.tenantId, tenantId), inArray(customerContacts.phoneHash, keys.contact)))
+                .limit(2).for('update');
+            if (matches.length > 1) return conflict();
+            if (matches.length) {
+                return NextResponse.json({ ok: false, message: 'Contato já existente.' }, { status: 400 });
+            }
+
             // 1. Create Organization
             await tx.insert(organizations).values({
                 id: orgId,
                 tenantId,
                 legalName: name.trim(),
-                cnpjHash: mockCnpjHash,
+                cnpjHash: 'pending:' + orgId,
                 createdAt: now,
             });
 
@@ -85,16 +85,18 @@ export async function POST(
                 organizationId: orgId,
                 customerId: customerId,
                 name: name.trim(),
-                phoneHash: conversation.phoneHash!,
-                phoneEncrypted: conversation.phoneEncrypted,
+                phoneHash: keys.hash,
+                phoneEncrypted: encryptString(keys.e164),
                 createdAt: now,
             });
 
             // 4. Update Conversation — include tenantId filter for cross-tenant safety
             await tx.update(conversations)
-                .set({ customerId })
+                .set({ customerId, organizationId: orgId })
                 .where(and(eq(conversations.id, conversationId), eq(conversations.tenantId, tenantId)));
+            return null;
         });
+        if (blocked) return blocked;
 
         // Publish events outside transaction
         await publishOperationalEvent({
@@ -123,8 +125,8 @@ export async function POST(
 
         return NextResponse.json({ ok: true });
 
-    } catch (err: any) {
-        logger.error('Failed to create customer from conversation', err as Error, { requestId });
-        return errorResponse('INTERNAL_ERROR' as any, 500, requestId, err.message);
+    } catch {
+        logger.error('Failed to create customer from conversation', undefined, { requestId });
+        return errorResponse(ErrorCode.DB_ERROR, 500, requestId, 'Falha ao cadastrar cliente.');
     }
 }

@@ -1,4 +1,6 @@
-import { and, desc, eq, sql, or, isNull, ne } from 'drizzle-orm';
+import { verifyContactCustomer } from '@/modules/customers/identity-resolver/identity-resolver.service';
+import { phoneKeys } from '@/infra/pii/phone';
+import { and, desc, eq, inArray, sql, or, isNull } from 'drizzle-orm';
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAdmin } from '@/infra/auth/guards';
 import { getDb, withTenantIdNotDeleted, withTenantNotDeleted } from '@/infra/db';
@@ -62,12 +64,10 @@ async function loadFrankSessionSafely(tenantId: string, phoneHash: string | null
             .limit(1);
 
         return frankSession ?? null;
-    } catch (error) {
+    } catch {
         logger.warn('conversation_details_frank_session_unavailable', {
             requestId,
             tenantId,
-            phoneHash,
-            error: error instanceof Error ? error.message : String(error),
         });
         return null;
     }
@@ -76,11 +76,10 @@ async function loadFrankSessionSafely(tenantId: string, phoneHash: string | null
 function safeDecryptConversationPhone(phoneEncrypted: string, requestId: string, conversationId: string) {
     try {
         return decryptString(phoneEncrypted);
-    } catch (error) {
+    } catch {
         logger.warn('conversation_details_phone_unavailable', {
             requestId,
             conversationId,
-            error: error instanceof Error ? error.message : String(error),
         });
         return null;
     }
@@ -109,8 +108,8 @@ export async function GET(request: NextRequest, context: { params: Promise<{ id:
         let lastOrder: typeof orders.$inferSelect | null = null;
         let lastQuote: typeof freightSimulations.$inferSelect | null = null;
         let shipment: typeof shipments.$inferSelect | null = null;
-        let resolvedCustomerId: string | null = conversation.customerId ?? null;
-        let resolvedOrganizationId: string | null = conversation.organizationId ?? null;
+        let resolvedCustomerId: string | null = null;
+        let resolvedOrganizationId: string | null = null;
         let dbCustomer: typeof customers.$inferSelect | null = null;
         let totalOrders = 0;
         let totalQuotes = 0;
@@ -122,49 +121,35 @@ export async function GET(request: NextRequest, context: { params: Promise<{ id:
         let upcomingTasks: typeof crmTasks.$inferSelect[] = [];
 
         try {
-            frankSession = await loadFrankSessionSafely(tenantId, conversation.phoneHash, requestId);
+            const phone = safeDecryptConversationPhone(conversation.phoneEncrypted, requestId, conversationId);
+            const keys = phone ? phoneKeys(phone, tenantId) : null;
+            if (!keys || !keys.conversation.includes(conversation.phoneHash)) {
+                throw new Error('PHONE_IDENTITY_MISMATCH');
+            }
+            const contacts = await db.select().from(customerContacts).where(and(
+                eq(customerContacts.tenantId, tenantId),
+                inArray(customerContacts.phoneHash, keys.contact),
+            )).limit(2);
+            if (contacts.length > 1) throw new Error('AMBIGUOUS_CONTACT');
+            const candidate = contacts[0];
+            if (candidate) {
+                const { customer, organization } = await verifyContactCustomer(db, tenantId, keys.e164, candidate);
+                if ((conversation.customerId && conversation.customerId !== candidate.customerId) ||
+                    (conversation.organizationId && conversation.organizationId !== customer.organizationId)) {
+                    throw new Error('CONVERSATION_IDENTITY_MISMATCH');
+                }
+                contact = candidate;
+                dbCustomer = customer;
+                organizationRecord = organization;
+                resolvedCustomerId = candidate.customerId;
+                resolvedOrganizationId = customer.organizationId;
+                const session = await loadFrankSessionSafely(tenantId, keys.hash, requestId);
+                if (session?.customerId === resolvedCustomerId &&
+                    (!session.organizationId || session.organizationId === resolvedOrganizationId)) {
+                    frankSession = session;
+                }
+            }
 
-            const [contactResult] = conversation.phoneHash
-                ? await db
-                    .select()
-                    .from(customerContacts)
-                    .where(and(eq(customerContacts.tenantId, tenantId), eq(customerContacts.phoneHash, conversation.phoneHash)))
-                    .limit(1)
-                : conversation.customerId
-                    ? await db
-                        .select()
-                        .from(customerContacts)
-                        .where(
-                            and(
-                                eq(customerContacts.tenantId, tenantId),
-                                eq(customerContacts.customerId, conversation.customerId),
-                            ),
-                        )
-                        .limit(1)
-                    : [];
-            contact = contactResult ?? null;
-
-            resolvedCustomerId = conversation.customerId ?? contact?.customerId ?? frankSession?.customerId ?? null;
-            resolvedOrganizationId =
-                conversation.organizationId ?? contact?.organizationId ?? frankSession?.organizationId ?? null;
-
-            const [organizationResult] = resolvedOrganizationId
-                ? await db
-                    .select()
-                    .from(organizations)
-                    .where(and(eq(organizations.tenantId, tenantId), eq(organizations.id, resolvedOrganizationId), ne(organizations.status, 'merged')))
-                    .limit(1)
-                : [];
-            organizationRecord = organizationResult ?? null;
-
-            const [customerResult] = resolvedCustomerId
-                ? await db
-                    .select()
-                    .from(customers)
-                    .where(and(eq(customers.tenantId, tenantId), eq(customers.id, resolvedCustomerId)))
-                    .limit(1)
-                : [];
-            dbCustomer = customerResult ?? null;
 
             if (resolvedCustomerId) {
                 const [ordersStats] = await db.select({ 
@@ -277,22 +262,13 @@ export async function GET(request: NextRequest, context: { params: Promise<{ id:
                         .limit(1)
                     : [];
             shipment = shipmentResult ?? null;
-        } catch (error) {
+        } catch {
             logger.warn('conversation_details_context_unavailable', {
                 requestId,
                 tenantId,
                 conversationId,
-                error: error instanceof Error ? error.message : String(error),
             });
         }
-        const [organizationResult] = resolvedOrganizationId
-            ? await db
-                .select()
-                .from(organizations)
-                .where(and(eq(organizations.tenantId, tenantId), eq(organizations.id, resolvedOrganizationId), ne(organizations.status, 'merged')))
-                .limit(1)
-            : [];
-        organizationRecord = organizationResult ?? null;
 
         const conversationQuotes = await db.select().from(simulations)
             .where(and(eq(simulations.tenantId, tenantId), eq(simulations.conversationId, conversationId)))
@@ -317,6 +293,8 @@ export async function GET(request: NextRequest, context: { params: Promise<{ id:
             data: {
                 conversation: {
                     ...safeConversation,
+                    customerId: contact ? conversation.customerId : null,
+                    organizationId: contact ? conversation.organizationId : null,
                     phone: plaintextPhone,
                     customer,
                     contact,
@@ -413,8 +391,8 @@ export async function GET(request: NextRequest, context: { params: Promise<{ id:
                 frankSession: frankSession ?? null,
             },
         });
-    } catch (err: any) {
-        logger.error('Failed to get conversation details', err as Error, { requestId });
-        return errorResponse('INTERNAL_ERROR' as any, 500, requestId, err.message);
+    } catch {
+        logger.error('Failed to get conversation details', undefined, { requestId });
+        return errorResponse('INTERNAL_ERROR' as any, 500, requestId, 'Falha ao carregar conversa.');
     }
 }

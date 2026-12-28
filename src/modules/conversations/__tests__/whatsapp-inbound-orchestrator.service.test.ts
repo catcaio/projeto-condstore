@@ -15,6 +15,10 @@ const mockResolveContextualIntent = vi.fn().mockImplementation((text: string) =>
     return { intent: 'SUPPORT', confidence: 0.9, entities: [] };
 });
 
+vi.mock('@/infra/db', () => ({ getDb: async () => ({
+    select: () => ({ from: () => ({ where: async () => [] }) }),
+}) }));
+
 vi.mock('@/modules/frank/intent-resolver', () => ({
     resolveIntent: (...args: any[]) => mockResolveIntent(...args),
     resolveContextualIntent: (...args: any[]) => mockResolveContextualIntent(...args)
@@ -51,7 +55,7 @@ vi.mock('@/infra/attribution/token-parser', () => ({
 }));
 
 vi.mock('@/modules/customers/identity-resolver/identity-resolver.service', () => ({
-    resolveCustomerByPhone: vi.fn()
+    withIdentityLock: async (_tenant: string, work: (tx: unknown) => Promise<unknown>) => work({})
 }));
 
 vi.mock('@/modules/customers/customer-resolution.service', () => ({
@@ -134,6 +138,29 @@ describe('WhatsApp Inbound Orchestrator', () => {
         (resolveConversationMode as any).mockReturnValue({ mode: 'ASSISTED', reason: 'test_default' });
     });
 
+    it('allows an explicit renewed opt-in to be checked after a legacy denial', async () => {
+        const { phoneKeys } = await import('@/infra/pii/phone');
+        const keys = phoneKeys(defaultPayload.fromE164, defaultPayload.tenantId);
+        vi.mocked(endUserConsentRepository.getConsent).mockResolvedValueOnce({
+            consentGiven: false, phoneHash: keys.conversation[1],
+        } as never);
+        vi.mocked(endUserConsentRepository.recordOptIn).mockRejectedValueOnce(new Error('renewal blocked'));
+        await expect(whatsappInboundOrchestrator.process({
+            ...defaultPayload, fromHash: keys.hash, rawBodyText: 'aceito',
+        })).rejects.toThrow('renewal blocked');
+        expect(conversationService.findOrCreateConversationByPhone).not.toHaveBeenCalled();
+    });
+
+    it('does not register consent when a shared number is unresolved', async () => {
+        const { customerResolutionService } = await import('@/modules/customers/customer-resolution.service');
+        vi.mocked(endUserConsentRepository.getConsent).mockResolvedValueOnce(null);
+        vi.mocked(customerResolutionService.resolveOrCreateCustomer).mockRejectedValueOnce(new Error('AMBIGUOUS_CONTACT'));
+        await expect(whatsappInboundOrchestrator.process({ ...defaultPayload, rawBodyText: 'sim' }))
+            .rejects.toThrow('AMBIGUOUS_CONTACT');
+        expect(endUserConsentRepository.recordOptIn).not.toHaveBeenCalled();
+        expect(conversationService.findOrCreateConversationByPhone).not.toHaveBeenCalled();
+    });
+
     it('Should block duplicate webhooks (Idempotent)', async () => {
         (inboundMessageDedupRepository.tryAcquire as any).mockResolvedValue(false);
         const policy = await whatsappInboundOrchestrator.process(defaultPayload);
@@ -154,6 +181,29 @@ describe('WhatsApp Inbound Orchestrator', () => {
         expect(catalogService.searchProductsByName).not.toHaveBeenCalled();
         expect(mockResolveIntent).not.toHaveBeenCalled();
         expect(mockResolveContextualIntent).not.toHaveBeenCalled();
+    });
+
+    it('does not start session, acquisition, funnel or suggestions when persistence detects revocation', async () => {
+        const { messageService } = await import('@/modules/conversations/application/orchestration/message.service');
+        const { funnelRepository } = await import('@/modules/funnel/funnel.repository');
+        const { createSessionState, updateSessionState, getSessionState } = await import('@/modules/frank/session.repository');
+        const { publishOperationalEvent } = await import('@/lib/events/operational-event-bus');
+        vi.mocked(getSessionState).mockResolvedValueOnce(null);
+        vi.mocked(messageService.processInbound).mockRejectedValueOnce(new Error('INBOUND_CONSENT_CHANGED'));
+        await expect(whatsappInboundOrchestrator.process(defaultPayload)).rejects.toThrow('INBOUND_CONSENT_CHANGED');
+        for (const write of [funnelRepository.saveEvent, createSessionState, updateSessionState,
+            publishOperationalEvent, suggestionService.generateSuggestion]) expect.soft(write).not.toHaveBeenCalled();
+    });
+
+    it('stops before side effects when consent changes immediately after message persistence', async () => {
+        const { funnelRepository } = await import('@/modules/funnel/funnel.repository');
+        const { createSessionState, updateSessionState } = await import('@/modules/frank/session.repository');
+        const { publishOperationalEvent } = await import('@/lib/events/operational-event-bus');
+        vi.mocked(endUserConsentRepository.getConsent)
+            .mockResolvedValueOnce({ consentGiven: true } as never).mockResolvedValueOnce(null);
+        expect(await whatsappInboundOrchestrator.process(defaultPayload)).toEqual({ type: 'ACK_ONLY' });
+        for (const write of [funnelRepository.saveEvent, createSessionState, updateSessionState,
+            publishOperationalEvent, suggestionService.generateSuggestion]) expect(write).not.toHaveBeenCalled();
     });
 
     it('Should abort AI processing when operator_active', async () => {
@@ -205,7 +255,7 @@ describe('WhatsApp Inbound Orchestrator', () => {
         
         expect(updateSessionState).toHaveBeenCalledWith('t1', 'hash', expect.objectContaining({
             currentIntent: 'SHIPMENT_STATUS'
-        }));
+        }), expect.any(Array));
     });
 
     it('Should fallback to standard intent when no session state exists', async () => {
@@ -218,10 +268,10 @@ describe('WhatsApp Inbound Orchestrator', () => {
         
         expect(mockResolveContextualIntent).toHaveBeenCalledWith('quero ver os produtos', null);
         
-        expect(createSessionState).toHaveBeenCalledWith('t1', 'hash');
+        expect(createSessionState).toHaveBeenCalledWith('t1', 'hash', undefined, expect.any(Array));
         expect(updateSessionState).toHaveBeenCalledWith('t1', 'hash', expect.objectContaining({
             currentIntent: expect.any(String)
-        }));
+        }), expect.any(Array));
     });
 
     it('Should override AUTO_REPLY_ALLOWED when conversation mode demands SUPERVISED', async () => {
@@ -250,12 +300,12 @@ describe('WhatsApp Inbound Orchestrator', () => {
 
         await whatsappInboundOrchestrator.process(payload);
         
-        expect(createSessionState).toHaveBeenCalledWith('t1', 'hash');
+        expect(createSessionState).toHaveBeenCalledWith('t1', 'hash', undefined, expect.any(Array));
         expect(updateSessionState).toHaveBeenCalledWith('t1', 'hash', expect.objectContaining({
             lastOrderId: 'uuid-1234',
             lastReferencedShipmentId: 'ship-5678',
             currentIntent: expect.any(String)
-        }));
+        }), expect.any(Array));
     });
 
     it('Should safely ignore invalid order without crashing and not persist anchor', async () => {
@@ -269,10 +319,10 @@ describe('WhatsApp Inbound Orchestrator', () => {
 
         await whatsappInboundOrchestrator.process(payload);
         
-        expect(createSessionState).toHaveBeenCalledWith('t1', 'hash');
+        expect(createSessionState).toHaveBeenCalledWith('t1', 'hash', undefined, expect.any(Array));
         expect(updateSessionState).toHaveBeenCalledWith('t1', 'hash', expect.objectContaining({
             currentIntent: expect.any(String)
-        }));
+        }), expect.any(Array));
         // Should purely persist intent, omitting lastOrderId mapping
         const callArgs = (updateSessionState as any).mock.calls[0][2];
         expect(callArgs).not.toHaveProperty('lastOrderId');
@@ -323,7 +373,7 @@ describe('WhatsApp Inbound Orchestrator', () => {
         // So updateSessionState should be called with autoResponsesCount: 0 (since it's not incremented).
         expect(updateSessionState).toHaveBeenCalledWith('t1', 'hash', expect.objectContaining({
             autoResponsesCount: 0
-        }));
+        }), expect.any(Array));
     });
     it('Should pass entitiesComplete signal to resolveConversationMode gate', async () => {
         const payload = { ...defaultPayload, rawBodyText: 'Frete para 12345-678 de uma mesa' };
@@ -365,13 +415,13 @@ describe('WhatsApp Inbound Orchestrator', () => {
         expect(extractAttributionTokenFromText).toHaveBeenCalledWith('Mensagem teste t=attr_token_999');
         expect(attributionClickRepository.consumeByToken).toHaveBeenCalledWith('attr_token_999', expect.any(Object));
 
-        expect(createSessionState).toHaveBeenCalledWith('t1', 'hash');
+        expect(createSessionState).toHaveBeenCalledWith('t1', 'hash', undefined, expect.any(Array));
         expect(updateSessionState).toHaveBeenCalledWith('t1', 'hash', expect.objectContaining({
             attributionToken: 'attr_token_999',
             utmSource: 'meta',
             utmCampaign: 'blackfriday',
             utmMedium: 'cpc'
-        }));
+        }), expect.any(Array));
     });
 
     it('Should override session UTMs with new attribution token and normalize empty strings', async () => {
@@ -407,7 +457,7 @@ describe('WhatsApp Inbound Orchestrator', () => {
             utmSource: 'meta',
             utmCampaign: null, // Empty string normalized
             utmMedium: 'social'
-        }));
+        }), expect.any(Array));
 
         // Verify funnel event uses the NEW attribution
         expect(funnelRepository.saveEvent).toHaveBeenCalledWith(expect.objectContaining({

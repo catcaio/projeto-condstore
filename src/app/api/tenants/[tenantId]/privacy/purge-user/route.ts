@@ -1,15 +1,17 @@
+import { ReviewRequired, subjectPlan } from '@/modules/privacy/minimize-subject';
+import { privacyKeys } from '@/modules/privacy/phone-snapshot';
 import { NextRequest, NextResponse } from "next/server";
 import { getDb } from "@/infra/db";
 import {
     messages, freightFunnelEvents,
-    organizations, sites, customerAccounts, customerTimelineEvents, deliveryProofs, invoices
+    tenants
 } from "@/drizzle/schema";
-import { eq, and } from "drizzle-orm";
+import { eq, and, inArray } from "drizzle-orm";
 import { endUserConsentRepository } from "@/infra/repositories/end-user-consent.repository";
 import { errorResponse, ErrorCode } from "@/infra/http/error-response";
 import { makeRequestId } from "@/infra/http/request-trace";
 import { structuredLogger } from "@/infra/log/logger";
-import { vectorPurgeService } from "@/modules/privacy/vector-purge.service";
+import { cleanupScope, previousCleanup, stageCleanup, finishCleanup } from '@/modules/privacy/vector-cleanup';
 import { requireAdminSession } from "@/infra/auth/tenant-route-guard";
 
 export async function DELETE(
@@ -32,64 +34,59 @@ export async function DELETE(
 
     try {
         const body = await request.json();
-        const { phoneHash, organizationId, source = 'admin_api' } = body;
+        const { phoneHash, organizationId } = body;
 
         if (!phoneHash && !organizationId) {
-            return errorResponse(ErrorCode.VALIDATION_ERROR, 400, requestId, "Missing phoneHash or organizationId in payload.");
+            return errorResponse(ErrorCode.VALIDATION_ERROR, 400, requestId, "Missing phoneHash in payload.");
         }
 
+        const minimize = body.scope === 'minimize';
+        const allowed = minimize ? ['phoneHash', 'scope', 'contactId', 'subjectVerified', 'retryVectors'] : ['phoneHash', 'retryVectors'];
+        if (organizationId || (minimize && (body.subjectVerified !== true || typeof body.contactId !== 'string' ||
+            !body.contactId.trim() || body.contactId.length > 36)) || Object.keys(body).some(k => !allowed.includes(k)) ||
+            ('retryVectors' in body && typeof body.retryVectors !== 'boolean')) {
+            return NextResponse.json({ error: 'Unsupported cleanup scope' }, { status: 400 });
+        }
+        const retryVectors = body.retryVectors === true;
+        const operation = request.headers.get('Idempotency-Key') ?? '';
+        if (typeof phoneHash !== 'string' ||
+            !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(operation)) {
+            return NextResponse.json({ error: 'Idempotency-Key UUID v4 required' }, { status: 400 });
+        }
+        const scope = cleanupScope(tenantId, operation.toLowerCase(), minimize
+            ? JSON.stringify(['minimize', phoneHash, body.contactId]) : phoneHash);
+        const source = 'admin_api';
         const db = await getDb();
-
-        let deletedMessages = 0;
-        let deletedFunnel = 0;
-
-        await db.transaction(async (tx) => {
-            if (phoneHash) {
-                // Revoke Consent (creates an audit log + removes consent tracking)
-                const ip = request.headers.get("x-forwarded-for") || "unknown";
-                await endUserConsentRepository.revokeConsent(tenantId, phoneHash, source, ip);
-
-                // Wipe Conversations
-                const [msgResult] = await tx
-                    .delete(messages)
-                    .where(and(eq(messages.tenantId, tenantId), eq(messages.phoneHash, phoneHash)));
-                deletedMessages = msgResult.affectedRows || 0;
-
-                // Wipe Funnel Events
-                const [funnelResult] = await tx
-                    .delete(freightFunnelEvents)
-                    .where(and(eq(freightFunnelEvents.tenantId, tenantId), eq(freightFunnelEvents.phoneHash, phoneHash)));
-                deletedFunnel = funnelResult.affectedRows || 0;
-
-                // Purge Vector Embeddings
-                await vectorPurgeService.deleteEmbeddingsByUser(tenantId, phoneHash);
+        const batch = await db.transaction(async tx => {
+            if (minimize) {
+                const [owner] = await tx.select({ id: tenants.id }).from(tenants).where(eq(tenants.id, tenantId)).for('update');
+                if (!owner) return null;
             }
-
-            if (organizationId) {
-                // Wipe physical financial + fulfillment links
-                await tx.delete(deliveryProofs).where(and(eq(deliveryProofs.tenantId, tenantId), eq(deliveryProofs.organizationId, organizationId)));
-                await tx.delete(invoices).where(and(eq(invoices.tenantId, tenantId), eq(invoices.organizationId, organizationId)));
-
-                // Anonymize Public Timelines without breaking referential integrity downstream
-                await tx.update(customerTimelineEvents)
-                    .set({ messagePublic: '[REDACTED]', metadataJson: null })
-                    .where(and(eq(customerTimelineEvents.tenantId, tenantId), eq(customerTimelineEvents.organizationId, organizationId)));
-
-                // Wipe core structures mapping
-                await tx.delete(customerAccounts).where(and(eq(customerAccounts.tenantId, tenantId), eq(customerAccounts.organizationId, organizationId)));
-                await tx.delete(sites).where(and(eq(sites.tenantId, tenantId), eq(sites.organizationId, organizationId)));
-                await tx.delete(organizations).where(and(eq(organizations.tenantId, tenantId), eq(organizations.id, organizationId)));
-            }
-
-            // NOTE: In the future, if specific unstructured vector chunks matching this user identity 
-            // exist in `tenant_document_chunks` for RAG memory arrays, they must be purged here as well.
-        });
+            const prior = await previousCleanup(tx, scope);
+            if (prior !== undefined) return prior;
+            if (retryVectors) return null;
+            const verified = await privacyKeys(tenantId, phoneHash, tx);
+            if (!verified.length || (minimize && verified[0] !== phoneHash)) return null;
+            const plan = minimize ? await subjectPlan(tx, tenantId, phoneHash, body.contactId) : null;
+            const keys = plan?.aliases ?? verified;
+            await endUserConsentRepository.revokeIdentities(tenantId, plan ? [phoneHash] : keys, source, tx);
+            const [msgResult] = await tx.delete(messages)
+                .where(and(eq(messages.tenantId, tenantId), inArray(messages.phoneHash, keys)));
+            const [funnelResult] = await tx.delete(freightFunnelEvents)
+                .where(and(eq(freightFunnelEvents.tenantId, tenantId), inArray(freightFunnelEvents.phoneHash, keys)));
+            const staged = await stageCleanup(tx, scope, plan?.sessions ?? keys, msgResult.affectedRows, funnelResult.affectedRows);
+            await plan?.apply();
+            return staged;
+        }, { isolationLevel: 'serializable' });
+        if (!batch) return NextResponse.json({ error: 'Identity or operation requires review' }, { status: 409 });
+        if (!await finishCleanup(scope, batch)) return NextResponse.json({
+            status: 'vector_cleanup_pending', sqlCommitted: true, retryVectors: true, completeErasure: false,
+        }, { status: 503 });
+        const { messages: deletedMessages, funnel: deletedFunnel } = batch;
 
         structuredLogger.info("lgpd_user_purged", {
             requestId,
             tenantId,
-            phoneHash: phoneHash || 'none',
-            organizationId: organizationId || 'none',
             deletedMessages,
             deletedFunnel,
             source,
@@ -97,14 +94,18 @@ export async function DELETE(
 
         return NextResponse.json({
             status: "ok",
-            message: "User permanently forgotten",
+            completeErasure: false,
+            message: "Requested SQL cleanup completed",
+            scope: minimize ? 'minimize' : 'transport_and_funnel',
+            retained: minimize ? ['minimalConsent', 'commercialRecords', 'manualReview', 'externalCopies'] : ['conversationMessages', 'consentHistory', 'contacts'],
             deletedRows: {
                 messages: deletedMessages,
                 funnelEvents: deletedFunnel
             }
         });
-    } catch (err) {
-        structuredLogger.error("lgpd_purge_failed", { requestId, tenantId, error: err });
+    } catch (error) {
+        if (error instanceof ReviewRequired) return NextResponse.json({ error: 'Identity requires review' }, { status: 409 });
+        structuredLogger.error("lgpd_purge_failed", { requestId, tenantId });
         return errorResponse(ErrorCode.UNKNOWN, 500, requestId, "Failed to purge user data.");
     }
 }

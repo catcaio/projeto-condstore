@@ -1,3 +1,5 @@
+import { projectionKey } from '@/modules/privacy/derived-records';
+import { phoneSessionWrite } from '@/infra/repositories/phone-session-write';
 import { randomUUID } from 'crypto';
 import { getDb } from '@/infra/db';
 import { notifications } from '@/drizzle/schema';
@@ -32,11 +34,11 @@ export const notificationsService = {
         priority?: NotificationPriority;
         payload?: Record<string, unknown>;
     }): Promise<string> {
-        const db = await getDb();
         const id = randomUUID();
 
         try {
-            await db.insert(notifications).values({
+            const key = params.entityType && params.entityId ? projectionKey(params.entityType, params.entityId) : undefined;
+            await phoneSessionWrite(params.tenantId, key, undefined, async db => db.insert(notifications).values({
                 id,
                 tenantId: params.tenantId,
                 userId: params.userId,
@@ -46,7 +48,7 @@ export const notificationsService = {
                 priority: params.priority ?? 'normal',
                 payload: params.payload ?? null,
                 read: false,
-            });
+            }));
 
             logger.info('notification_created', { id, type: params.type, userId: params.userId });
             return id;

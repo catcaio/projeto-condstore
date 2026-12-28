@@ -1,16 +1,15 @@
+import { phoneSessionWrite } from '@/infra/repositories/phone-session-write';
 import { getDb } from '@/infra/db';
 import { frankSuggestions, type NewFrankSuggestionRecord, type FrankSuggestionRecord } from '@/drizzle/schema';
 import { eq, and, desc } from 'drizzle-orm';
 import { randomUUID } from 'crypto';
 
 export class SuggestionRepository {
-    async create(data: Omit<NewFrankSuggestionRecord, 'id' | 'createdAt'>): Promise<string> {
-        const db = await getDb();
+    async create(data: Omit<NewFrankSuggestionRecord, 'id' | 'createdAt'>, aliases?: string[]): Promise<string> {
         const id = randomUUID();
 
-        await db.insert(frankSuggestions).values({
-            id,
-            ...data,
+        await phoneSessionWrite(data.tenantId, data.sessionId, aliases, async db => {
+            await db.insert(frankSuggestions).values({ id, ...data });
         });
 
         return id;

@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { resolveCustomerByPhone } from './identity-resolver.service';
+import { encryptString } from '@/infra/pii/crypto';
 import { getDb } from '@/infra/db';
-import { normalizePhone, hashPhone } from '@/lib/phone/normalize-phone';
 
 vi.mock('@/infra/db', () => {
     const mockSelect = vi.fn();
@@ -29,6 +29,7 @@ describe('Identity Resolver Service', () => {
     it('resolves customer ids by exact hash match', async () => {
         const mockWhere = vi.fn().mockReturnValue({
             limit: vi.fn().mockResolvedValue([{
+                phoneEncrypted: encryptString(rawPhone),
                 contactId: 'contact-1',
                 organizationId: 'org-1',
                 customerId: 'cust-1'
@@ -51,6 +52,23 @@ describe('Identity Resolver Service', () => {
         expect(getDb).toHaveBeenCalled();
     });
 
+    it.each([
+        [null, 'org-1'],
+        [encryptString('1130000000'), 'org-1'],
+        [encryptString(rawPhone), 'org-2'],
+        [encryptString(rawPhone), null],
+    ])('blocks unverified contact or organization %#', async (phoneEncrypted, organizationId) => {
+        const rows = [
+            [{ contactId: 'c', customerId: 'cust', organizationId: 'org-1', phoneEncrypted }],
+            organizationId ? [{ organizationId }] : [],
+        ];
+        const db = await getDb();
+        vi.mocked(db.select).mockImplementation(() => ({
+            from: () => ({ where: () => ({ limit: () => rows.shift() }) }),
+        }) as never);
+        await expect(resolveCustomerByPhone(tenantId, rawPhone)).rejects.toThrow();
+    });
+
     it('returns null if no record matched', async () => {
         const mockWhere = vi.fn().mockReturnValue({
             limit: vi.fn().mockResolvedValue([])
@@ -64,7 +82,7 @@ describe('Identity Resolver Service', () => {
         expect(result).toBeNull();
     });
 
-    it('handles query failures gracefully', async () => {
+    it('propagates query failures instead of reporting absence', async () => {
         const mockWhere = vi.fn().mockReturnValue({
             limit: vi.fn().mockRejectedValue(new Error('DB connection failed'))
         });
@@ -72,7 +90,6 @@ describe('Identity Resolver Service', () => {
         const dbInstance = await getDb();
         (dbInstance.select as any).mockReturnValue({ from: mockFrom });
 
-        const result = await resolveCustomerByPhone(tenantId, rawPhone);
-        expect(result).toBeNull();
+        await expect(resolveCustomerByPhone(tenantId, rawPhone)).rejects.toThrow('DB connection failed');
     });
 });

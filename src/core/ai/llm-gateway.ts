@@ -120,12 +120,6 @@ function getRagDocsMaxChunks(): number {
   return Math.min(value, 10);
 }
 
-function getRagChatMaxChunks(): number {
-  const value = Number.parseInt(process.env.RAG_CHAT_MAX_CHUNKS || '2', 10);
-  if (!Number.isFinite(value) || value < 0) return 2;
-  return Math.min(value, 10);
-}
-
 function getRagMaxContextChars(): number {
   const value = Number.parseInt(process.env.RAG_MAX_CONTEXT_CHARS || '1500', 10);
   if (!Number.isFinite(value) || value <= 0) return 1500;
@@ -144,12 +138,6 @@ function getRagDocsMinScore(): number {
   return Math.max(0, Math.min(value, 1));
 }
 
-function getRagChatMinScore(): number {
-  const value = Number.parseFloat(process.env.RAG_CHAT_MIN_SCORE || process.env.RAG_MIN_SCORE || '0.75');
-  if (!Number.isFinite(value)) return 0.75;
-  return Math.max(0, Math.min(value, 1));
-}
-
 function getRagMinAvgScore(): number {
   const value = Number.parseFloat(process.env.RAG_MIN_AVG_SCORE || '0.78');
   if (!Number.isFinite(value)) return 0.78;
@@ -164,7 +152,6 @@ function truncateRagChunkText(text: string, maxLen = 500): string {
 
 function buildContextTextV2(
   docsChunks: Array<{ score: number; text: string; meta: { path?: string } }>,
-  chatChunks: Array<{ score: number; text: string; meta: { created_at: string } }>,
 ): string {
   const parts: string[] = [];
 
@@ -174,19 +161,6 @@ function buildContextTextV2(
       const score = Number.isFinite(chunk.score) ? chunk.score.toFixed(2) : '0.00';
       const path = typeof chunk.meta?.path === 'string' ? chunk.meta.path : 'n/a';
       parts.push(`[D${index + 1}] (score=${score}, path=${path})`);
-      parts.push(truncateRagChunkText(chunk.text, 500));
-      parts.push('');
-    });
-  }
-
-  if (chatChunks.length > 0) {
-    parts.push('### Contexto (Memória)');
-    chatChunks.forEach((chunk, index) => {
-      const score = Number.isFinite(chunk.score) ? chunk.score.toFixed(2) : '0.00';
-      const datePart = typeof chunk.meta?.created_at === 'string'
-        ? chunk.meta.created_at.slice(0, 10)
-        : 'n/a';
-      parts.push(`[M${index + 1}] (score=${score}, date=${datePart})`);
       parts.push(truncateRagChunkText(chunk.text, 500));
       parts.push('');
     });
@@ -359,23 +333,23 @@ class ObservedProvider implements AIProvider {
         try {
           const ragResult = await retrieveContextMulti({
             tenantId: this.meta.tenantId,
-            query: input.user,
+            query: sanitizedUser,
             docsLimit: getRagDocsMaxChunks(),
-            chatLimit: getRagChatMaxChunks(),
+            chatLimit: 0,
             phoneHash: input.sessionId,
           });
           const docsMinScore = getRagDocsMinScore();
-          const chatMinScore = getRagChatMinScore();
-          const docsChunks = ragResult.docs.filter((chunk) => chunk.score >= docsMinScore);
-          const chatChunks = ragResult.chat.filter((chunk) => chunk.score >= chatMinScore);
-          const scoredChunks = [...docsChunks, ...chatChunks];
+          const docsChunks = ragResult.docs.filter(({ score, meta }) => Number.isFinite(score) && score >= docsMinScore
+            && meta.source === 'repo' && meta.path && Number.isInteger(meta.chunk_index)
+            && meta.event_id === `repo:${meta.path}:${meta.chunk_index}`);
+          const scoredChunks = docsChunks;
           const avgScore = scoredChunks.length > 0
             ? (scoredChunks.reduce((sum, chunk) => sum + chunk.score, 0) / scoredChunks.length)
             : 0;
           const minAvgScore = getRagMinAvgScore();
           const qualityGateFailed = scoredChunks.length > 0 && avgScore < minAvgScore;
-          const filteredOut = (ragResult.chunks.length > 0 && scoredChunks.length === 0) || qualityGateFailed;
-          const ragText = buildContextTextV2(docsChunks, chatChunks);
+          const filteredOut = (ragResult.docs.length > 0 && scoredChunks.length === 0) || qualityGateFailed;
+          const ragText = buildContextTextV2(docsChunks);
           const trimmed = ragText.slice(0, getRagMaxContextChars());
           const ragLatencyMs = Date.now() - ragStartedAt;
           const shouldInject = Boolean(trimmed) && !qualityGateFailed;
@@ -388,23 +362,23 @@ class ObservedProvider implements AIProvider {
             filteredOut,
             cacheHit: ragResult.cacheHit === true,
             docsChunks: docsChunks.length,
-            chatChunks: chatChunks.length,
+            chatChunks: 0,
             avgScore,
             qualityGateFailed,
             enabledSource: ragActivation.source,
           };
 
           finalInput = {
-            ...input,
+            ...finalInput,
             system: shouldInject && trimmed
-              ? mergeSystemPromptWithRag(input.system, trimmed)
-              : input.system,
+              ? mergeSystemPromptWithRag(finalSystem, trimmed)
+              : finalSystem,
             metadata: {
               ...(input.metadata ?? {}),
               ragUsed: shouldInject,
               ragChunks: scoredChunks.length,
               ragDocsChunks: docsChunks.length,
-              ragChatChunks: chatChunks.length,
+              ragChatChunks: 0,
               ragLatencyMs: ragResult.cacheHit ? 0 : ragLatencyMs,
               ragCacheHit: ragResult.cacheHit === true,
               ragFilteredOut: filteredOut,
@@ -412,7 +386,7 @@ class ObservedProvider implements AIProvider {
               ragQualityGateFailed: qualityGateFailed,
             },
           };
-        } catch (error) {
+        } catch {
           ragLog = {
             enabled: false,
             chunks: 0,
@@ -427,7 +401,7 @@ class ObservedProvider implements AIProvider {
             enabledSource: ragActivation.source,
           };
           finalInput = {
-            ...input,
+            ...finalInput,
             metadata: {
               ...(input.metadata ?? {}),
               ragUsed: false,
@@ -439,7 +413,6 @@ class ObservedProvider implements AIProvider {
             provider_type: this.meta.providerType,
             model: this.meta.model,
             latency_ms: ragLog.latencyMs,
-            error: (error as Error).message,
           });
         }
       }

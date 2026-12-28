@@ -1,3 +1,5 @@
+import { encryptString } from '@/infra/pii/crypto';
+import { phoneKeys } from '@/infra/pii/phone';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import * as dbInfra from '@/infra/db';
 import { conversationRepository } from '@/modules/conversations/infrastructure/conversation.repository';
@@ -66,31 +68,55 @@ describe('conversationRepository.findOrCreateConversationByPhone', () => {
         vi.clearAllMocks();
     });
 
+    it.each([
+        ['other', '1130000000', 'AMBIGUOUS_CONVERSATION'],
+        ['org', '1130000001', 'PHONE_IDENTITY_MISMATCH'],
+    ])('rejects a conflicting organization or ciphertext %#', async (organizationId, phone, reason) => {
+        const keys = phoneKeys('1130000000', 'tenant-1');
+        const existing = { id: 'conv', phoneHash: keys.hash, organizationId, phoneEncrypted: encryptString(phone) };
+        const update = vi.fn(() => ({ set: () => ({ where: () => [{ affectedRows: 1 }] }) }));
+        const db = {
+            transaction: async (work: (tx: unknown) => Promise<unknown>) => work(db),
+            select: () => ({ from: () => ({ where: () => ({
+                for: () => [{ id: 'tenant-1' }],
+                limit: () => [existing],
+                orderBy: () => ({ limit: () => Object.assign([existing], { for: () => [existing] }) }),
+            }) }) }),
+            update,
+        };
+        vi.mocked(dbInfra.getDb).mockResolvedValue(db as never);
+        await expect(conversationRepository.findOrCreateConversationByPhone('tenant-1', keys.hash,
+            encryptString(keys.e164), { customerId: 'cust', organizationId: 'org' })).rejects.toThrow(reason);
+        expect(update).not.toHaveBeenCalled();
+    });
+
     it.each(['sent', 'delivered'])('reuses an existing conversation in %s status for the same phone', async (status) => {
+        const keys = phoneKeys('1130000000', 'tenant-1');
         const existingConversation = {
             id: 'conv-1',
             tenantId: 'tenant-1',
-            phoneHash: 'hash-1',
-            phoneEncrypted: 'enc-1',
+            phoneHash: keys.conversation[1],
+            phoneEncrypted: encryptString(keys.e164),
             status,
         };
 
-        const limitMock = vi.fn().mockResolvedValueOnce([existingConversation]);
+        const limitMock = vi.fn().mockReturnValueOnce({ for: async () => [existingConversation] });
         const orderByMock = vi.fn().mockReturnValue({ limit: limitMock });
-        const whereMock = vi.fn().mockReturnValue({ orderBy: orderByMock });
+        const whereMock = vi.fn().mockReturnValue({ orderBy: orderByMock, for: async () => [{ id: "tenant-1" }] });
         const fromMock = vi.fn().mockReturnValue({ where: whereMock });
         const selectMock = vi.fn().mockReturnValue({ from: fromMock });
         const insertMock = vi.fn();
 
         vi.mocked(dbInfra.getDb).mockResolvedValue({
+            transaction: async function (work: Function) { return work(this); },
             select: selectMock,
             insert: insertMock,
         } as any);
 
         const result = await conversationRepository.findOrCreateConversationByPhone(
             'tenant-1',
-            'hash-1',
-            'enc-1'
+            keys.hash,
+            existingConversation.phoneEncrypted
         );
 
         expect(result).toEqual(existingConversation);

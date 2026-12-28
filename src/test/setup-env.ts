@@ -31,3 +31,4 @@ if (!process.env.AUTH_SECRET) {
 // so the development-fallback branch is never reached in tests.
 // We do NOT override NODE_ENV here to avoid breaking other test assertions
 // that depend on NODE_ENV === 'test'.
+process.env.PHONE_IDENTITY_SECRET_V1 = 'synthetic-only-'.repeat(4);

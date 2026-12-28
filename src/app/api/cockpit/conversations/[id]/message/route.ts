@@ -1,3 +1,4 @@
+import { hashPhoneForTenant } from '@/infra/pii/phone';
 import { NextRequest, NextResponse } from 'next/server';
 import { conversationService } from '@/modules/conversations/server';
 import { requireAdmin } from '@/infra/auth/guards';
@@ -89,6 +90,7 @@ export async function POST(
             requestId,
         );
 
+        const sessionId = hashPhoneForTenant(plaintextPhone, tenantId).hash;
         const outboundMetadata = {
             status: 'queued_for_send',
             requestId,
@@ -158,7 +160,7 @@ export async function POST(
                 eventType: 'first_reply_sent',
                 eventDomain: 'OPERATIONS',
                 customerId: conversation.customerId ?? null,
-                sessionId: conversation.phoneHash,
+                sessionId,
                 payload: {
                     conversationId,
                     operatorId,

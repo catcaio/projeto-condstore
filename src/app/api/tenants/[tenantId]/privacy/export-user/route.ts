@@ -1,9 +1,11 @@
+import { effectiveConsent } from '@/infra/pii/consent';
+import { privacyKeys } from '@/modules/privacy/phone-snapshot';
 import { NextRequest, NextResponse } from "next/server";
 import { getDb } from "@/infra/db";
 import {
-    messages, freightFunnelEvents, endUserConsents, userConsentsLog
+    conversations, conversationMessages, messages, freightFunnelEvents, endUserConsents, userConsentsLog
 } from "@/drizzle/schema";
-import { eq, and } from "drizzle-orm";
+import { eq, and, inArray } from "drizzle-orm";
 import { errorResponse, ErrorCode } from "@/infra/http/error-response";
 import { makeRequestId } from "@/infra/http/request-trace";
 import { structuredLogger } from "@/infra/log/logger";
@@ -34,43 +36,56 @@ export async function POST(
             return errorResponse(ErrorCode.VALIDATION_ERROR, 400, requestId, "Missing phoneHash in payload.");
         }
 
-        const db = await getDb();
-
-        const userMessages = await db.select().from(messages).where(and(eq(messages.tenantId, tenantId), eq(messages.phoneHash, phoneHash)));
-        const userFunnel = await db.select().from(freightFunnelEvents).where(and(eq(freightFunnelEvents.tenantId, tenantId), eq(freightFunnelEvents.phoneHash, phoneHash)));
-        const consent = await db.select().from(endUserConsents).where(and(eq(endUserConsents.tenantId, tenantId), eq(endUserConsents.phoneHash, phoneHash))).limit(1);
-        const consentLogs = await db.select().from(userConsentsLog).where(and(eq(userConsentsLog.tenantId, tenantId), eq(userConsentsLog.phoneHash, phoneHash)));
-
-        structuredLogger.info("lgpd_user_exported", {
-            requestId,
-            tenantId,
-            phoneHash,
-            messagesCount: userMessages.length,
-            funnelCount: userFunnel.length
-        });
-
-        return NextResponse.json({
-            status: "ok",
-            data: {
-                consent: consent[0] || null,
-                consentHistory: consentLogs,
-                messages: userMessages.map(m => ({
-                    id: m.messageSid,
-                    date: m.createdAt,
-                    direction: m.direction,
-                    intent: m.intent,
-                    body: m.body
-                })),
-                funnelEvents: userFunnel.map(f => ({
-                    id: f.id,
-                    date: f.createdAt,
-                    stage: f.stage,
-                    source: f.utmSource
-                }))
+        return await (await getDb()).transaction(async db => {
+            const keys = await privacyKeys(tenantId, phoneHash, db);
+            if (phoneHash && !keys.length) {
+                return NextResponse.json({ error: 'Identity requires review' }, { status: 409 });
             }
-        });
-    } catch (err) {
-        structuredLogger.error("lgpd_export_failed", { requestId, tenantId, error: err });
+
+            const threads = await db.select({ id: conversations.id }).from(conversations).where(and(
+                eq(conversations.tenantId, tenantId), inArray(conversations.phoneHash, keys)));
+            const transcript = threads.length ? await db.select({
+                id: conversationMessages.id, date: conversationMessages.createdAt,
+                direction: conversationMessages.direction, body: conversationMessages.message,
+            }).from(conversationMessages).where(and(eq(conversationMessages.tenantId, tenantId),
+                inArray(conversationMessages.conversationId, threads.map(row => row.id)))) : [];
+
+            const userMessages = await db.select().from(messages).where(and(eq(messages.tenantId, tenantId), inArray(messages.phoneHash, keys)));
+            const userFunnel = await db.select().from(freightFunnelEvents).where(and(eq(freightFunnelEvents.tenantId, tenantId), inArray(freightFunnelEvents.phoneHash, keys)));
+            const consent = await db.select().from(endUserConsents).where(and(eq(endUserConsents.tenantId, tenantId), inArray(endUserConsents.phoneHash, keys)));
+            const consentLogs = await db.select().from(userConsentsLog).where(and(eq(userConsentsLog.tenantId, tenantId), inArray(userConsentsLog.phoneHash, keys)));
+
+            structuredLogger.info("lgpd_user_exported", {
+                requestId,
+                tenantId,
+                messagesCount: userMessages.length,
+                funnelCount: userFunnel.length
+            });
+
+            return NextResponse.json({
+                status: "ok",
+                data: {
+                    consent: effectiveConsent(keys[0], consent, consentLogs),
+                    conversationMessages: transcript,
+                    consentHistory: consentLogs,
+                    messages: userMessages.map(m => ({
+                        id: m.messageSid,
+                        date: m.createdAt,
+                        direction: m.direction,
+                        intent: m.intent,
+                        body: m.body
+                    })),
+                    funnelEvents: userFunnel.map(f => ({
+                        id: f.id,
+                        date: f.createdAt,
+                        stage: f.stage,
+                        source: f.utmSource
+                    }))
+                }
+            });
+        }, { isolationLevel: 'repeatable read', accessMode: 'read only' });
+    } catch {
+        structuredLogger.error("lgpd_export_failed", { requestId, tenantId });
         return errorResponse(ErrorCode.UNKNOWN, 500, requestId, "Failed to export user data.");
     }
 }
