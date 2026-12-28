@@ -1,3 +1,4 @@
+import { phoneSessionWrite } from '@/infra/repositories/phone-session-write';
 /**
  * Frank Async Worker.
  *
@@ -111,11 +112,10 @@ export async function enqueueIncomingMessage(data: {
         return 'noop';
     }
 
-    const db = await getDb();
     const { randomUUID } = await import('crypto');
     const id = randomUUID();
 
-    await db.insert(incomingMessages).values({
+    await phoneSessionWrite(data.tenantId, data.sessionId, undefined, async db => db.insert(incomingMessages).values({
         id,
         tenantId: data.tenantId,
         sessionId: data.sessionId,
@@ -123,7 +123,7 @@ export async function enqueueIncomingMessage(data: {
         phone: data.phone ?? null,
         twilioPayload: data.twilioPayload ?? null,
         processed: false,
-    });
+    }));
 
     logger.info('frank_worker_message_enqueued', {
         tenantId: data.tenantId,

@@ -67,24 +67,19 @@ describe('LGPD Purge User Route (Customer Central)', () => {
         const data = await response.json();
 
         expect(response.status).toBe(400);
-        expect(data.error.message).toBe('Missing phoneHash or organizationId in payload.');
+        expect(data.error.message).toBe('Missing phoneHash in payload.');
     });
 
-    it('Should wipe organization data when organizationId is provided', async () => {
+    it('refuses organization-wide deletion through the subject route', async () => {
         mockRequest.json.mockResolvedValue({ organizationId: 'org-abc' });
 
         const response = await purgeUserRoute(mockRequest, { params: Promise.resolve({ tenantId: 'tenant-1' }) } as any);
         const data = await response.json();
 
-        expect(response.status).toBe(200);
-        expect(mockDb.transaction).toHaveBeenCalled();
-
-        // Assert deletes
-        expect(mockTx.delete).toHaveBeenCalled();
-
-        // Assert anonymizations (timeline)
-        expect(mockTx.update).toHaveBeenCalled();
-        expect(mockTx.set).toHaveBeenCalledWith({ messagePublic: '[REDACTED]', metadataJson: null });
-        expect(data.message).toBe('Requested SQL cleanup completed');
+        expect(response.status).toBe(400);
+        expect(data.error).toBe('Unsupported cleanup scope');
+        expect(mockDb.transaction).not.toHaveBeenCalled();
+        expect(mockTx.delete).not.toHaveBeenCalled();
+        expect(mockTx.update).not.toHaveBeenCalled();
     });
 });

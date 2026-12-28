@@ -1,3 +1,4 @@
+import { phoneSessionWrite } from '@/infra/repositories/phone-session-write';
 import { randomUUID } from 'crypto';
 import { getDb } from '@/infra/db';
 import { ecosystemEvents } from '@/drizzle/schema';
@@ -52,10 +53,10 @@ export const ecosystemEventsService = {
         source: string;
     }): Promise<string> {
         const id = randomUUID();
-        const db = await getDb();
 
         try {
-            await db.insert(ecosystemEvents).values({
+            const thread = params.entityType === 'conversation' ? params.entityId : undefined;
+            await phoneSessionWrite(params.tenantId, thread, undefined, async db => db.insert(ecosystemEvents).values({
                 id,
                 tenantId: params.tenantId,
                 type: params.type,
@@ -64,7 +65,7 @@ export const ecosystemEventsService = {
                 payloadJson: params.payload,
                 actor: params.actor,
                 source: params.source,
-            });
+            }));
 
             // Notify in-process subscribers (fire-and-forget to avoid blocking the caller)
             const handlers = subscribers.get(params.type) ?? [];

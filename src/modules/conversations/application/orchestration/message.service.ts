@@ -1,3 +1,4 @@
+import { assertNotRetired } from '@/infra/repositories/phone-session-write';
 /**
  * Message Service (Timeline Orchestrator)
  *
@@ -206,6 +207,7 @@ export const messageService = {
         const db = await getDb();
 
         const outboundResult = await db.transaction(async (tx) => {
+            await assertNotRetired(tx, params.tenantId, params.conversationId);
             const messageId = randomUUID();
             const advanceConversation = params.options?.advanceConversation ?? true;
 

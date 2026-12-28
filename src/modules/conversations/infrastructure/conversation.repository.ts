@@ -1,6 +1,7 @@
+import { phoneSessionWrite } from '@/infra/repositories/phone-session-write';
 import { decryptString } from '@/infra/pii/crypto';
 import { phoneKeys } from '@/infra/pii/phone';
-import { withIdentityLock } from '@/modules/customers/identity-resolver/identity-resolver.service';
+import { withIdentityLock, resolveCustomerByPhone } from '@/modules/customers/identity-resolver/identity-resolver.service';
 import { eq, and, desc, sql, inArray, gt, asc, ne } from 'drizzle-orm';
 import { getDb, withTenantNotDeleted } from '@/infra/db';
 import {
@@ -47,11 +48,16 @@ export const conversationRepository = {
         tenantId: string,
         phoneHash: string,
         phoneEncrypted: string,
-        identity?: { customerId?: string | null; organizationId?: string | null }
+        identity?: { contactId?: string | null; customerId?: string | null; organizationId?: string | null }
     ): Promise<ConversationRecord> {
         const keys = phoneKeys(decryptString(phoneEncrypted), tenantId);
         if (keys.hash !== phoneHash) throw new Error('PHONE_IDENTITY_MISMATCH');
         return withIdentityLock(tenantId, async db => {
+            if (identity?.contactId) {
+                const current = await resolveCustomerByPhone(tenantId, keys.e164, db);
+                if (current?.contactId !== identity.contactId || current.customerId !== identity.customerId ||
+                    current.organizationId !== identity.organizationId) throw new Error('INBOUND_IDENTITY_CHANGED');
+            }
             const active = await db.select()
                 .from(conversations)
                 .where(
@@ -213,36 +219,37 @@ export const conversationRepository = {
         metadata?: Record<string, any>,
         providerMessageId?: string
     ): Promise<ConversationMessageRecord> {
-        const db = await getDb();
-        const { randomUUID } = await import('crypto');
-        const id = randomUUID();
+        return phoneSessionWrite(tenantId, conversationId, undefined, async db => {
+            const { randomUUID } = await import('crypto');
+            const id = randomUUID();
 
-        await db.insert(conversationMessages).values({
-            id,
-            tenantId,
-            conversationId,
-            direction: 'inbound',
-            source: 'WHATSAPP',
-            message,
-            metadata: metadata || null,
-            providerMessageId: providerMessageId || null,
-            deliveryStatus: 'delivered', // Inbound messages are implicitly delivered
+            await db.insert(conversationMessages).values({
+                id,
+                tenantId,
+                conversationId,
+                direction: 'inbound',
+                source: 'WHATSAPP',
+                message,
+                metadata: metadata || null,
+                providerMessageId: providerMessageId || null,
+                deliveryStatus: 'delivered', // Inbound messages are implicitly delivered
+            });
+
+            await db.update(conversations)
+                .set({
+                    lastMessageAt: sql`CURRENT_TIMESTAMP`,
+                    status: 'awaiting_human'
+                })
+                .where(and(eq(conversations.tenantId, tenantId), eq(conversations.id, conversationId)));
+
+            const [newMsg] = await db.select()
+                .from(conversationMessages)
+                .where(and(eq(conversationMessages.tenantId, tenantId), eq(conversationMessages.id, id)))
+                .limit(1);
+
+            if (!newMsg) throw new Error('Failed to insert inbound message');
+            return newMsg;
         });
-
-        await db.update(conversations)
-            .set({
-                lastMessageAt: sql`CURRENT_TIMESTAMP`,
-                status: 'awaiting_human'
-            })
-            .where(and(eq(conversations.tenantId, tenantId), eq(conversations.id, conversationId)));
-
-        const [newMsg] = await db.select()
-            .from(conversationMessages)
-            .where(and(eq(conversationMessages.tenantId, tenantId), eq(conversationMessages.id, id)))
-            .limit(1);
-
-        if (!newMsg) throw new Error('Failed to insert inbound message');
-        return newMsg;
     },
 
     async appendOutboundMessage(
@@ -253,38 +260,39 @@ export const conversationRepository = {
         metadata?: Record<string, any>,
         options?: { advanceConversation?: boolean }
     ): Promise<ConversationMessageRecord> {
-        const db = await getDb();
-        const { randomUUID } = await import('crypto');
-        const id = randomUUID();
-        const advanceConversation = options?.advanceConversation ?? true;
+        return phoneSessionWrite(tenantId, conversationId, undefined, async db => {
+            const { randomUUID } = await import('crypto');
+            const id = randomUUID();
+            const advanceConversation = options?.advanceConversation ?? true;
 
-        await db.insert(conversationMessages).values({
-            id,
-            tenantId,
-            conversationId,
-            direction: 'outbound',
-            source,
-            message,
-            metadata: metadata || null,
-            deliveryStatus: 'queued' // Wait for TWILIO to change this explicitly
+            await db.insert(conversationMessages).values({
+                id,
+                tenantId,
+                conversationId,
+                direction: 'outbound',
+                source,
+                message,
+                metadata: metadata || null,
+                deliveryStatus: 'queued' // Wait for TWILIO to change this explicitly
+            });
+
+            if (advanceConversation) {
+                await db.update(conversations)
+                    .set({
+                        lastMessageAt: sql`CURRENT_TIMESTAMP`,
+                        status: 'sent'
+                    })
+                    .where(and(eq(conversations.tenantId, tenantId), eq(conversations.id, conversationId)));
+            }
+
+            const [newMsg] = await db.select()
+                .from(conversationMessages)
+                .where(and(eq(conversationMessages.tenantId, tenantId), eq(conversationMessages.id, id)))
+                .limit(1);
+
+            if (!newMsg) throw new Error('Failed to insert outbound message');
+            return newMsg;
         });
-
-        if (advanceConversation) {
-            await db.update(conversations)
-                .set({
-                    lastMessageAt: sql`CURRENT_TIMESTAMP`,
-                    status: 'sent'
-                })
-                .where(and(eq(conversations.tenantId, tenantId), eq(conversations.id, conversationId)));
-        }
-
-        const [newMsg] = await db.select()
-            .from(conversationMessages)
-            .where(and(eq(conversationMessages.tenantId, tenantId), eq(conversationMessages.id, id)))
-            .limit(1);
-
-        if (!newMsg) throw new Error('Failed to insert outbound message');
-        return newMsg;
     },
 
     async assignConversation(
@@ -293,19 +301,20 @@ export const conversationRepository = {
         assignedTo: string,
         assignedBy?: string
     ): Promise<void> {
-        const db = await getDb();
+        return phoneSessionWrite(tenantId, conversationId, undefined, async db => {
 
-        await db.update(conversations)
-            .set({ assignedTo })
-            .where(and(eq(conversations.tenantId, tenantId), eq(conversations.id, conversationId)));
+            await db.update(conversations)
+                .set({ assignedTo })
+                .where(and(eq(conversations.tenantId, tenantId), eq(conversations.id, conversationId)));
 
-        const { randomUUID } = await import('crypto');
-        await db.insert(conversationAssignments).values({
-            id: randomUUID(),
-            tenantId,
-            conversationId,
-            assignedTo,
-            assignedBy: assignedBy || null,
+            const { randomUUID } = await import('crypto');
+            await db.insert(conversationAssignments).values({
+                id: randomUUID(),
+                tenantId,
+                conversationId,
+                assignedTo,
+                assignedBy: assignedBy || null,
+            });
         });
     },
 

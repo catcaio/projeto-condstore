@@ -148,7 +148,7 @@ export const whatsappInboundOrchestrator = {
         const contactName = payload.profileName || 'Novo Lead WhatsApp';
         const denied = new Error('OPT_IN_DENIED');
         const identity = hasConsent
-            ? await customerResolutionService.resolveOrCreateCustomer(tenantId, fromE164, contactName)
+            ? await customerResolutionService.resolveOrCreateCustomer(tenantId, fromE164, contactName, undefined, true)
             : await withIdentityLock(tenantId, async tx => {
                 const candidate = await customerResolutionService.resolveOrCreateCustomer(tenantId, fromE164, contactName, tx);
                 const accepted = await endUserConsentRepository.recordOptIn(tenantId, fromHash, 'whatsapp_frank', {
@@ -200,7 +200,7 @@ export const whatsappInboundOrchestrator = {
         structuredLogger.info('whatsapp_orchestrator_step', { step: 'iniciando_resolucao_conversation', tenantId, messageSid, requestId, fromHash });
         const conversation = await conversationService.findOrCreateConversationByPhone(
             tenantId, fromHash, encryptString(fromE164),
-            { customerId: identity.customerId, organizationId: identity.organizationId }
+            { customerId: identity.customerId, organizationId: identity.organizationId, contactId: identity.contactId }
         );
         structuredLogger.info('whatsapp_orchestrator_step', { step: 'conversation_resolvida', tenantId, messageSid, requestId, conversationId: conversation.id });
 

@@ -7,7 +7,7 @@ import { randomUUID } from 'crypto';
 type IdentityTx = Parameters<Parameters<typeof withIdentityLock>[1]>[0];
 
 export const customerResolutionService = {
-    async resolveOrCreateCustomer(tenantId: string, phone: string, nameFallback: string = 'Novo Lead WhatsApp', transaction?: IdentityTx): Promise<{ customerId: string, organizationId: string, isNew: boolean, contactId: string | null }> {
+    async resolveOrCreateCustomer(tenantId: string, phone: string, nameFallback: string = 'Novo Lead WhatsApp', transaction?: IdentityTx, requireExisting = false): Promise<{ customerId: string, organizationId: string, isNew: boolean, contactId: string | null }> {
         const { hash, e164 } = hashPhoneForTenant(phone, tenantId);
         const resolve = async (db: IdentityTx) => {
             const existing = await resolveCustomerByPhone(tenantId, e164, db);
@@ -16,6 +16,7 @@ export const customerResolutionService = {
                 if (!customerId || !organizationId) throw new Error('INCOMPLETE_CONTACT');
                 return { customerId, organizationId, contactId, isNew: false };
             }
+            if (requireExisting) throw new Error('INBOUND_IDENTITY_CHANGED');
             const organizationId = randomUUID();
             const customerId = randomUUID();
             const contactId = randomUUID();

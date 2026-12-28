@@ -39,6 +39,7 @@ const REDACT_KEY_PATTERNS = [
   /password/i,
   /token/i,
   /phone/i,
+  /^(fromHash|sessionId|contactId)$/i,
   /message/i,
   /body/i,
   /payload/i,
@@ -128,7 +129,7 @@ export const structuredLogger = {
         extras: {
           logger: 'structured',
           logMessage: message,
-          context,
+          context: sanitizeValue(context),
         },
         tags: {
           logger: 'structured',

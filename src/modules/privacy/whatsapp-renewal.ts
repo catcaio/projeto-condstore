@@ -54,3 +54,8 @@ export async function renewWhatsAppConsent(tenantId: string, phone: string, resp
         }
     });
 }
+
+export async function discardChallenge(tx: import('./phone-snapshot').PrivacyTx, tenantId: string, hash: string) {
+    await tx.delete(queueJobs).where(and(eq(queueJobs.tenantId, tenantId), eq(queueJobs.type, type),
+        eq(queueJobs.id, digest([type, tenantId, hash]).slice(0, 36)), eq(queueJobs.status, status)));
+}
