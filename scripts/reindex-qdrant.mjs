@@ -59,11 +59,6 @@ function resolveChannelSelection({ docs, chat, full }) {
   };
 }
 
-function computeSinceIso(sinceHours) {
-  const ms = Math.max(1, Math.trunc(sinceHours)) * 60 * 60 * 1000;
-  return new Date(Date.now() - ms).toISOString();
-}
-
 function parseJsonBlocks(stdout, prefix) {
   const values = [];
   const escaped = prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -88,20 +83,6 @@ function parseDocsIngestSummary(stdout) {
   }
   for (const block of parseJsonBlocks(stdout, 'DOCS_INGEST_SOURCE')) {
     const n = block?.skippedEmpty;
-    if (typeof n === 'number') skipped = n;
-  }
-  return { upserted, skipped };
-}
-
-function parseChatIngestSummary(stdout) {
-  let upserted = 0;
-  let skipped = 0;
-  for (const block of parseJsonBlocks(stdout, 'UPSERT_BATCH_OK')) {
-    const n = block?.upsertedPoints;
-    if (typeof n === 'number') upserted = Math.max(upserted, n);
-  }
-  for (const block of parseJsonBlocks(stdout, 'INGEST_SOURCE')) {
-    const n = block?.skippedMissingSanitized;
     if (typeof n === 'number') skipped = n;
   }
   return { upserted, skipped };
@@ -147,6 +128,7 @@ async function main() {
   const parsedFull = parseBool(args.full);
   const parsedSinceHours = parseNum(args.sinceHours);
   const sel = resolveChannelSelection({ docs: parsedDocs, chat: parsedChat, full: parsedFull });
+  if (sel.chat) throw new Error('CHAT_REINDEX_SUSPENDED');
   const sinceHours = typeof parsedSinceHours === 'number' ? Math.max(1, parsedSinceHours) : null;
 
   console.log('REINDEX_START', JSON.stringify({
@@ -158,7 +140,7 @@ async function main() {
   }, null, 2));
 
   let docsSummary = { upserted: 0, skipped: 0 };
-  let chatSummary = { upserted: 0, skipped: 0 };
+  const chatSummary = { upserted: 0, skipped: 0 };
 
   if (sel.docs) {
     const docsScript = path.join(process.cwd(), 'scripts', 'ingest-docs-to-qdrant.mjs');
@@ -166,16 +148,6 @@ async function main() {
     docsSummary = parseDocsIngestSummary(stdout);
   }
 
-  if (sel.chat) {
-    const chatScript = path.join(process.cwd(), 'scripts', 'ingest-frank-events-to-qdrant.mjs');
-    const chatArgs = ['--tenantId', tenantId];
-    if (!sel.full && sinceHours != null) {
-      chatArgs.push('--from', computeSinceIso(sinceHours));
-    }
-    chatArgs.push('--limit', sel.full ? '50000' : '5000');
-    const { stdout } = await runNodeScript(chatScript, chatArgs);
-    chatSummary = parseChatIngestSummary(stdout);
-  }
 
   const summary = {
     tenantId,

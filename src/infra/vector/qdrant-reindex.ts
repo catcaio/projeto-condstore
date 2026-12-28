@@ -78,11 +78,6 @@ function resolveChannelSelection(input: QdrantReindexInput) {
   };
 }
 
-function computeSinceIso(sinceHours: number): string {
-  const ms = Math.max(1, Math.trunc(sinceHours)) * 60 * 60 * 1000;
-  return new Date(Date.now() - ms).toISOString();
-}
-
 async function runScript(scriptPath: string, args: string[]): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     const child = spawn(resolveNodeCommand(), [scriptPath, ...args], {
@@ -130,36 +125,18 @@ function parseDocsIngestSummary(stdout: string): ParsedChildSummary {
   return { upserted, skipped };
 }
 
-function parseChatIngestSummary(stdout: string): ParsedChildSummary {
-  let upserted = 0;
-  let skipped = 0;
-  for (const upsert of parseJsonBlocks(stdout, 'UPSERT_BATCH_OK')) {
-    if (upsert && typeof upsert === 'object') {
-      const n = (upsert as { upsertedPoints?: unknown }).upsertedPoints;
-      if (typeof n === 'number') upserted = Math.max(upserted, n);
-    }
-  }
-  for (const src of parseJsonBlocks(stdout, 'INGEST_SOURCE')) {
-    if (src && typeof src === 'object') {
-      const n = (src as { skippedMissingSanitized?: unknown }).skippedMissingSanitized;
-      if (typeof n === 'number') skipped = n;
-    }
-  }
-
-  return { upserted, skipped };
-}
-
 export async function runQdrantReindex(input: QdrantReindexInput): Promise<QdrantReindexSummary> {
   const tenantId = input.tenantId?.trim();
   if (!tenantId) throw new Error('tenantId is required');
 
   const { docs, chat, full } = resolveChannelSelection(input);
+  if (chat) throw new Error('CHAT_REINDEX_SUSPENDED');
   const sinceHours = typeof input.sinceHours === 'number' && Number.isFinite(input.sinceHours)
     ? Math.max(1, Math.trunc(input.sinceHours))
     : null;
 
   let docsSummary: ParsedChildSummary = { upserted: 0, skipped: 0 };
-  let chatSummary: ParsedChildSummary = { upserted: 0, skipped: 0 };
+  const chatSummary: ParsedChildSummary = { upserted: 0, skipped: 0 };
 
   if (docs) {
     const docsScript = path.join(process.cwd(), 'scripts', 'ingest-docs-to-qdrant.mjs');
@@ -167,17 +144,6 @@ export async function runQdrantReindex(input: QdrantReindexInput): Promise<Qdran
     docsSummary = parseDocsIngestSummary(stdout);
   }
 
-  if (chat) {
-    const chatScript = path.join(process.cwd(), 'scripts', 'ingest-frank-events-to-qdrant.mjs');
-    const args = ['--tenantId', tenantId];
-    if (!full && sinceHours != null) {
-      args.push('--from', computeSinceIso(sinceHours));
-    }
-    // Use a higher default ceiling for operational reindex runs.
-    args.push('--limit', full ? '50000' : '5000');
-    const { stdout } = await runScript(chatScript, args);
-    chatSummary = parseChatIngestSummary(stdout);
-  }
 
   return {
     tenantId,

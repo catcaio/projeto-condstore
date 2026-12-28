@@ -74,3 +74,13 @@ Até a decisão, rejeite pedidos de eliminação completa ou de escopo adicional
 ### Repetição da limpeza vetorial em teste
 
 Cada `DELETE purge-user` por telefone exige o cabeçalho `Idempotency-Key` com UUID v4 gerado pelo cliente. Se o SQL foi confirmado e a limpeza vetorial ficou pendente, confira `queue_jobs` no estado `awaiting_vectors`. Reenvie o mesmo UUID e o mesmo `phoneHash` original com `retryVectors: true`. A repetição deve alcançar somente os IDs já capturados, mesmo após novo aceite, sem revogar outra vez ou excluir mensagens recentes. Sem lote correspondente espere HTTP 409 e interrompa. Não gere outro UUID para contornar a divergência. Verifique a remoção dos IDs da fila ao concluir e a preservação dos eventos posteriores.
+
+### Reaceite no WhatsApp
+
+Após negativa auditada e com vínculo único verificável, envie “Aceito” no canal autenticado. A primeira mensagem só solicita a confirmação. Responda com o comando recebido em até cinco minutos. Há três tentativas por desafio. Uma nova revogação invalida o comando. Em caso de expiração, solicite outro. A decisão só vale com registro posterior à negativa na precisão do banco. Sem vínculo ou evidência suficiente, mantenha o bloqueio. O registro técnico em `queue_jobs` fica fora do processamento de tarefas, contém apenas prova derivada e metadados, é consumido na confirmação e substituído na próxima emissão após expirar. A expiração lógica não remove registros abandonados.
+
+### Reindexação suspensa
+
+A reindexação de chat está suspensa, inclusive no modo padrão ou misto. Selecione exclusivamente documentos quando aplicável. Antes da transição, interrompa agendamentos e drene processos e requisições anteriores. Uma versão antiga em execução pode continuar gravando. Mesmo no rollback mantenha a suspensão em todas as entradas.
+
+A limpeza vetorial continua parcial. Lotes concluídos já descartaram seus IDs e a presença do evento em SQL não prova elegibilidade. Para reabrir, reconcilie o histórico, defina a guarda dos marcadores de exclusão por evento e tenant e valide a ordenação entre gravações e exclusões no destino, inclusive após perda de confirmação. Uma consulta antes do envio não protege contra uma gravação em trânsito. A decisão sobre retenção de transcrição, CRM e eventos SQL segue pendente.
