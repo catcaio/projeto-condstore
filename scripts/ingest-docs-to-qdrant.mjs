@@ -275,9 +275,10 @@ async function searchPoints(qdrantUrl, collection, vector, tenantId, limit = 3) 
     body: {
       vector,
       limit,
-      with_payload: true,
+      with_payload: false,
       filter: {
-        must: [{ key: 'tenant_id', match: { value: tenantId } }],
+        must: [{ key: 'tenant_id', match: { value: tenantId } },
+          { key: 'source', match: { value: 'repo' } }, { is_empty: { key: 'event_id' } }],
       },
     },
   });
@@ -412,11 +413,10 @@ async function main() {
     const searchRes = await searchPoints(qdrantUrl, collection, queryVector, tenantId, searchLimit);
     const top = Array.isArray(searchRes?.result)
       ? searchRes.result.map((item) => ({
-          score: item?.score ?? null,
-          payload: item?.payload ?? null,
+          score: Number.isFinite(item?.score) ? item.score : null,
         }))
       : [];
-    console.log('QDRANT_SEARCH_TOP', JSON.stringify({ query: searchQuery, top }, null, 2));
+    console.log('QDRANT_SEARCH_TOP', JSON.stringify({ top }, null, 2));
   }
 }
 

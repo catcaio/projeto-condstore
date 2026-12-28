@@ -98,6 +98,7 @@ export async function searchPoints(
   vector: number[],
   filter?: QdrantSearchFilter,
   limit = 10,
+  payloadFields?: string[],
 ): Promise<{ status: number; body?: unknown }> {
   const response = await qdrantRequest(
     `/collections/${encodeURIComponent(collection)}/points/search`,
@@ -106,7 +107,7 @@ export async function searchPoints(
       body: {
         vector,
         limit,
-        with_payload: true,
+        with_payload: payloadFields ?? true,
         ...(filter ? { filter } : {}),
       },
     },
