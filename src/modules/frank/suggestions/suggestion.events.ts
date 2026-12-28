@@ -22,7 +22,7 @@ export interface SuggestionRejectedPayload extends Record<string, unknown> {
 }
 
 export function emitSuggestionGenerated(tenantId: string, payload: SuggestionGeneratedPayload, aliases?: string[]) {
-    publishOperationalEvent({
+    const event = {
         tenantId,
         eventDomain: 'OPERATIONS',
         eventType: 'frank_suggestion_generated',
@@ -30,7 +30,9 @@ export function emitSuggestionGenerated(tenantId: string, payload: SuggestionGen
         customerId: null,
         sessionId: payload.sessionId,
         payload
-    }, aliases).catch(() => {});
+    } as const;
+    const delivery = aliases ? publishOperationalEvent(event, aliases) : publishOperationalEvent(event);
+    delivery.catch(() => {});
 }
 
 export function emitSuggestionApproved(tenantId: string, payload: SuggestionApprovedPayload) {
